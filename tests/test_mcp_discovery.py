@@ -16,6 +16,10 @@ class MCPDiscoveryTests(unittest.TestCase):
     @patch.dict("os.environ",{},clear=True)
     def test_disabled(self):
         self.assertFalse(enabled())
-    @patch.dict("os.environ",{"MCP_ENABLED":"true","MCP_ACCESS_TOKEN":"x"*32},clear=True)
+    @patch.dict("os.environ",{"MCP_ENABLED":"true","MCP_AUTH_MODE":"internal","MCP_ACCESS_TOKEN":"x"*32},clear=True)
     def test_configured(self):
         self.assertTrue(enabled())
+
+    @patch.dict("os.environ",{"MCP_ENABLED":"true","MCP_ACCESS_TOKEN":"x"*32},clear=True)
+    def test_default_oauth_does_not_fall_back_to_static_token(self):
+        self.assertFalse(enabled())
