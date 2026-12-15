@@ -1,7 +1,22 @@
-"""Draft-only deployment bootstrap. No provider credentials or send operations."""
+"""Draft-only deployment foundation. No provider credentials or send operations."""
+import logging
+import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
+from starlette.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from database import migrate, database_ready
 
-app = FastAPI(title="PWC Messaging Bridge", docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    if os.environ.get("DATABASE_URL"):
+        try:
+            await run_in_threadpool(migrate)
+        except Exception:
+            logging.getLogger(__name__).error("Database migration failed; check database connectivity and permissions")
+    yield
+
+app = FastAPI(title="PWC Messaging Bridge", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 @app.get("/health")
 def health():
@@ -9,9 +24,10 @@ def health():
 
 @app.get("/ready")
 def ready():
-    return {"status": "bootstrap_ready", "webhook_enabled": False, "mcp_enabled": False}
+    if not database_ready():
+        return JSONResponse(status_code=503, content={"status": "database_not_ready", "database_connected": False, "webhook_enabled": False, "mcp_enabled": False})
+    return {"status": "database_ready", "database_connected": True, "webhook_enabled": False, "mcp_enabled": False}
 
 @app.post("/webhooks/unipile")
 def webhook():
-    # Fail closed until the provider signature contract and durable ingress are implemented.
     raise HTTPException(status_code=503, detail="Webhook ingestion not configured")
