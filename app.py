@@ -1,11 +1,12 @@
-"""Draft-only deployment foundation. No provider credentials or send operations."""
+"""Scoped webhook ingestion only. No AI callbacks or send capability."""
 import logging
 import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from database import migrate, database_ready
+from database import migrate, database_ready, store_event
+from webhooks import verify, normalize, MAX_BODY
 
 @asynccontextmanager
 async def lifespan(app):
@@ -13,10 +14,15 @@ async def lifespan(app):
         try:
             await run_in_threadpool(migrate)
         except Exception:
-            logging.getLogger(__name__).error("Database migration failed; check database connectivity and permissions")
+            logging.getLogger(__name__).error("Database migration failed")
     yield
 
 app = FastAPI(title="PWC Messaging Bridge", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+def configured():
+    return os.environ.get("WEBHOOK_ENABLED", "").lower() == "true" and all(
+        os.environ.get(key, "").strip() for key in
+        ("UNIPILE_WEBHOOK_SECRET", "UNIPILE_ACCOUNT_ID", "UNIPILE_TEST_CHAT_ID"))
 
 @app.get("/health")
 def health():
@@ -26,8 +32,31 @@ def health():
 def ready():
     if not database_ready():
         return JSONResponse(status_code=503, content={"status": "database_not_ready", "database_connected": False, "webhook_enabled": False, "mcp_enabled": False})
-    return {"status": "database_ready", "database_connected": True, "webhook_enabled": False, "mcp_enabled": False}
+    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False}
 
 @app.post("/webhooks/unipile")
-def webhook():
-    raise HTTPException(status_code=503, detail="Webhook ingestion not configured")
+async def webhook(request: Request):
+    if not configured():
+        raise HTTPException(status_code=503, detail="Webhook ingestion disabled or incomplete")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="Expected JSON")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        body.extend(chunk)
+    raw = bytes(body)
+    if not verify(raw, request.headers.get("unipile-signature"), os.environ["UNIPILE_WEBHOOK_SECRET"]):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+    try:
+        event = normalize(raw, os.environ["UNIPILE_ACCOUNT_ID"], os.environ["UNIPILE_TEST_CHAT_ID"])
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise HTTPException(status_code=400, detail="Invalid event") from None
+    if event is None:
+        return {"received": True, "result": "ignored"}
+    try:
+        result = await run_in_threadpool(store_event, event)
+    except Exception:
+        logging.getLogger(__name__).error("Webhook metadata persistence failed")
+        raise HTTPException(status_code=503, detail="Storage unavailable") from None
+    return {"received": True, "result": result}
