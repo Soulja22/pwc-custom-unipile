@@ -1,0 +1,50 @@
+"""OAuth resource-server verification for a single authorised PWC operator."""
+import os
+import jwt
+from jwt import PyJWKClient
+from functools import lru_cache
+from urllib.parse import urlsplit
+
+SCOPE="pwc.linkedin.read"
+KEYS=("MCP_OAUTH_ISSUER","MCP_OAUTH_JWKS_URL","MCP_OAUTH_RESOURCE","MCP_OAUTH_ALLOWED_SUBJECT")
+
+def config():
+    c={k:os.getenv(k,"").strip() for k in KEYS}
+    if not all(c.values()):
+        raise ValueError("OAuth configuration incomplete")
+    for k in KEYS[:3]:
+        p=urlsplit(c[k])
+        if p.scheme!="https" or not p.hostname or p.username or p.password or p.fragment or p.query:
+            raise ValueError("Invalid OAuth URL")
+    return c
+
+def configured():
+    try:
+        config()
+        return True
+    except ValueError:
+        return False
+
+@lru_cache(maxsize=4)
+def jwks(url):
+    return PyJWKClient(url,cache_jwk_set=True,lifespan=300,timeout=5)
+
+def metadata():
+    c=config()
+    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE],"bearer_methods_supported":["header"]}
+
+def verify(token):
+    c=config()
+    if not isinstance(token,str) or len(token)>16384 or not token:
+        raise ValueError("Invalid token")
+    header=jwt.get_unverified_header(token)
+    if header.get("alg")!="RS256" or not isinstance(header.get("kid"),str):
+        raise ValueError("Unsupported token")
+    key=jwks(c["MCP_OAUTH_JWKS_URL"]).get_signing_key_from_jwt(token)
+    claims=jwt.decode(token,key.key,algorithms=["RS256"],issuer=c["MCP_OAUTH_ISSUER"],audience=c["MCP_OAUTH_RESOURCE"],options={"require":["exp","iss","aud","sub","iat"]},leeway=15)
+    if claims["sub"]!=c["MCP_OAUTH_ALLOWED_SUBJECT"]:
+        raise ValueError("Subject not authorised")
+    scopes=claims.get("scope","")
+    if not isinstance(scopes,str) or SCOPE not in scopes.split():
+        raise ValueError("Scope not authorised")
+    return claims["sub"]
