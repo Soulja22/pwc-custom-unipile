@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from database import migrate, database_ready, store_event
+from database import migrate, database_ready, store_event, migrate_subscriptions, subscription_schema_ready
 from webhooks import verify, normalize, MAX_BODY
 from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled
 
@@ -14,6 +14,7 @@ async def lifespan(app):
     if os.environ.get("DATABASE_URL"):
         try:
             await run_in_threadpool(migrate)
+            await run_in_threadpool(migrate_subscriptions)
         except Exception:
             logging.getLogger(__name__).error("Database migration failed")
     yield
@@ -34,7 +35,7 @@ def health():
 def ready():
     if not database_ready():
         return JSONResponse(status_code=503, content={"status": "database_not_ready", "database_connected": False, "webhook_enabled": False, "mcp_enabled": False})
-    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False, "mcp_discovery_enabled": mcp_discovery_enabled()}
+    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False, "mcp_discovery_enabled": mcp_discovery_enabled(), "subscription_schema_ready": subscription_schema_ready()}
 
 @app.post("/webhooks/unipile")
 async def webhook(request: Request):
