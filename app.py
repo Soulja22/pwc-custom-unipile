@@ -7,6 +7,7 @@ from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from database import migrate, database_ready, store_event
 from webhooks import verify, normalize, MAX_BODY
+from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled
 
 @asynccontextmanager
 async def lifespan(app):
@@ -18,6 +19,7 @@ async def lifespan(app):
     yield
 
 app = FastAPI(title="PWC Messaging Bridge", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.include_router(mcp_router)
 
 def configured():
     return os.environ.get("WEBHOOK_ENABLED", "").lower() == "true" and all(
@@ -32,7 +34,7 @@ def health():
 def ready():
     if not database_ready():
         return JSONResponse(status_code=503, content={"status": "database_not_ready", "database_connected": False, "webhook_enabled": False, "mcp_enabled": False})
-    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False}
+    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False, "mcp_discovery_enabled": mcp_discovery_enabled()}
 
 @app.post("/webhooks/unipile")
 async def webhook(request: Request):
