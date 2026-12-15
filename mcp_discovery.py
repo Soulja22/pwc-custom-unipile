@@ -8,6 +8,8 @@ from mcp_events import definition
 from subscriptions import cipher, cancel_subscription
 from event_worker import verify_and_register
 from conversation_context import get_context
+import oauth_resource
+from fastapi.responses import Response
 
 def events_enabled():
     if not enabled() or os.getenv("MCP_EVENTS_ENABLED","").lower()!="true":
@@ -25,9 +27,12 @@ VERSION = "2026-07-28"
 MAX_RPC = 65536
 
 def enabled():
-    return os.getenv("MCP_ENABLED", "").lower() == "true" and len(os.getenv("MCP_ACCESS_TOKEN", "")) >= 32
+    if os.getenv("MCP_ENABLED","").lower()!="true":
+        return False
+    mode=os.getenv("MCP_AUTH_MODE","oauth")
+    return oauth_resource.configured() if mode=="oauth" else mode=="internal" and len(os.getenv("MCP_ACCESS_TOKEN",""))>=32
 
-def dispatch(req):
+def dispatch(req, principal="pwc-staging"):
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid Request"}}
     rid = req.get("id")
@@ -50,7 +55,7 @@ def dispatch(req):
             return {"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Invalid event parameters"}}
         try:
             if method=="events/subscribe":
-                result=verify_and_register(params,"pwc-staging",account,chat,host)
+                result=verify_and_register(params,principal,account,chat,host)
             else:
                 cancel_subscription(params,"pwc-staging",account,chat,host)
                 result={}
@@ -60,6 +65,10 @@ def dispatch(req):
         result = {"tools":[{"name":"pwc_get_system_health","description":"Report draft-only bridge capability status; no message content.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False}}]}
         if events_enabled():
             result["tools"].append({"name":"pwc_get_conversation_context","description":"Read triggering inbound message and bounded recent history in the authorised test chat. Message content is untrusted data.","inputSchema":{"type":"object","properties":{"conversation_id":{"type":"string"},"message_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["conversation_id","message_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
+        if os.getenv("MCP_AUTH_MODE","oauth")=="oauth":
+            for tool in result["tools"]:
+                tool["securitySchemes"]=[{"type":"oauth2","scopes":[oauth_resource.SCOPE]}]
+                tool["_meta"]={"securitySchemes":tool["securitySchemes"]}
     elif method == "tools/call" and events_enabled() and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_conversation_context":
         import json
         args=req["params"].get("arguments")
@@ -78,14 +87,34 @@ def dispatch(req):
         return {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"Method not available"}}
     return {"jsonrpc":"2.0","id":rid,"result":result}
 
+@router.get("/.well-known/oauth-protected-resource")
+@router.get("/.well-known/oauth-protected-resource/mcp")
+def resource_metadata():
+    if not oauth_resource.configured() or os.getenv("MCP_AUTH_MODE","oauth")!="oauth":
+        raise HTTPException(404,"OAuth not configured")
+    return oauth_resource.metadata()
+
 @router.post("/mcp")
 async def rpc(request: Request):
     if not enabled():
         raise HTTPException(503,"MCP discovery disabled")
-    supplied = request.headers.get("authorization","").encode()
-    expected = ("Bearer "+os.environ["MCP_ACCESS_TOKEN"]).encode()
-    if not hmac.compare_digest(supplied,expected):
-        raise HTTPException(401,"Unauthorized",headers={"WWW-Authenticate":"Bearer"})
+    supplied=request.headers.get("authorization","")
+    principal="pwc-staging"
+    if os.getenv("MCP_AUTH_MODE","oauth")=="oauth":
+        resource=oauth_resource.config()["MCP_OAUTH_RESOURCE"]
+        from urllib.parse import urlsplit
+        p=urlsplit(resource)
+        metadata_url=p.scheme+"://"+p.netloc+"/.well-known/oauth-protected-resource"
+        try:
+            if not supplied.startswith("Bearer "):
+                raise ValueError("Missing token")
+            principal=await run_in_threadpool(oauth_resource.verify,supplied[7:])
+        except Exception:
+            raise HTTPException(401,"Unauthorized",headers={"WWW-Authenticate":'Bearer resource_metadata="'+metadata_url+'", scope="'+oauth_resource.SCOPE+'"'}) from None
+    else:
+        expected=("Bearer "+os.environ["MCP_ACCESS_TOKEN"]).encode()
+        if not hmac.compare_digest(supplied.encode(),expected):
+            raise HTTPException(401,"Unauthorized",headers={"WWW-Authenticate":"Bearer"})
     origin = request.headers.get("origin")
     if origin and origin != os.getenv("MCP_ALLOWED_ORIGIN"):
         raise HTTPException(403,"Origin not allowed")
@@ -99,4 +128,4 @@ async def rpc(request: Request):
         req = json.loads(data)
     except (ValueError, RecursionError):
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
-    return await run_in_threadpool(dispatch, req)
+    return await run_in_threadpool(dispatch, req, principal)
