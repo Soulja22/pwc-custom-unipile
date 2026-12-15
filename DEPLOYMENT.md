@@ -23,3 +23,7 @@ The receiver verifies Unipile v2 t/v0 HMAC-SHA256 signatures over timestamp + ".
 After deployment and review, set WEBHOOK_ENABLED=true and confirm /ready reports webhook_enabled true. Enable only the matching Unipile destination. Send a controlled test message and inspect delivery logs and the scoped event record. Verify duplicate deliveries do not add another event row; manually reply and verify the last outbound timestamp. Disable the destination and WEBHOOK_ENABLED on failure. Do not broaden to other conversations yet.
 
 The earlier bootstrap-only webhook description above is superseded by this section. Native MCP events and draft generation remain unimplemented.
+
+## MCP discovery foundation
+
+The /mcp POST endpoint is disabled by default. MCP_ENABLED=true and a securely generated MCP_ACCESS_TOKEN of at least 32 characters permit a controlled bearer-authenticated discovery test only. Keep disabled until reviewed; do not share the token. MCP_ALLOWED_ORIGIN optionally permits one browser origin. The readiness endpoint distinguishes discovery from full MCP event readiness. No subscription or callback support is advertised yet. ChatGPT plugin authentication compatibility remains to be tested; this is not an OAuth implementation. No outbound sending exists.
