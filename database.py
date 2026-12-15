@@ -72,3 +72,41 @@ def store_event(event):
                 paused=true, updated_at=now()
         """, (account, chat, inbound, outbound))
         return "recorded"
+
+
+def migrate_subscriptions():
+    """Create version 2 without altering existing event ingestion."""
+    with connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(7620261215)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pwc_mcp_subscriptions (
+            subscription_id text PRIMARY KEY,
+            account_id text NOT NULL,
+            conversation_id text NOT NULL,
+            callback_url text NOT NULL,
+            encrypted_secret bytea NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            expires_at timestamptz NOT NULL,
+            active boolean NOT NULL DEFAULT false
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pwc_mcp_deliveries (
+            subscription_id text NOT NULL REFERENCES pwc_mcp_subscriptions(subscription_id) ON DELETE CASCADE,
+            account_id text NOT NULL,
+            message_id text NOT NULL,
+            event_id text NOT NULL,
+            status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','leased','delivered','failed','cancelled')),
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            next_attempt_at timestamptz NOT NULL DEFAULT now(),
+            lease_until timestamptz,
+            delivered_at timestamptz,
+            PRIMARY KEY (subscription_id,account_id,message_id),
+            FOREIGN KEY (account_id,event_id) REFERENCES pwc_webhook_events(account_id,event_id)
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS pwc_delivery_due ON pwc_mcp_deliveries(status,next_attempt_at)")
+        conn.execute("INSERT INTO pwc_schema_migrations(version) VALUES (2) ON CONFLICT DO NOTHING")
+
+def subscription_schema_ready():
+    try:
+        with connection() as conn:
+            return bool(conn.execute("SELECT 1 FROM pwc_schema_migrations WHERE version=2").fetchone())
+    except (psycopg.Error, RuntimeError, ValueError):
+        return False
