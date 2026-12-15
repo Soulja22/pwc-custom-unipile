@@ -10,3 +10,16 @@ POST /webhooks/unipile intentionally returns 503 until provider signature verifi
 No outbound messaging or live account access exists in this application.
 Local tests: pip install -r requirements.txt; python -m unittest discover -s tests -v.
 Do not merge or activate production ingestion before review.
+
+
+## Scoped webhook ingestion
+
+Keep the Unipile destination disabled while configuring. Rotate any exposed webhook signing secret in Unipile and store its replacement directly in Railway, never in GitHub or chat.
+
+Set UNIPILE_ACCOUNT_ID to the authorised account, UNIPILE_TEST_CHAT_ID to a controlled consenting test conversation, and UNIPILE_WEBHOOK_SECRET to the rotated endpoint secret. WEBHOOK_ENABLED must remain false until these are configured and the deployment is reviewed.
+
+The receiver verifies Unipile v2 t/v0 HMAC-SHA256 signatures over timestamp + "." + exact raw body with a 300-second freshness window. It stores only metadata for message.new events within the selected account and chat. Other accounts, chats, providers and event types are ignored. No message text, attachments, AI callbacks or sends are implemented.
+
+After deployment and review, set WEBHOOK_ENABLED=true and confirm /ready reports webhook_enabled true. Enable only the matching Unipile destination. Send a controlled test message and inspect delivery logs and the scoped event record. Verify duplicate deliveries do not add another event row; manually reply and verify the last outbound timestamp. Disable the destination and WEBHOOK_ENABLED on failure. Do not broaden to other conversations yet.
+
+The earlier bootstrap-only webhook description above is superseded by this section. Native MCP events and draft generation remain unimplemented.
