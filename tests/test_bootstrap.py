@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from app import health, ready, webhook
 from fastapi import HTTPException
 
@@ -7,9 +8,15 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(health()["status"], "ok")
         self.assertFalse(health()["sending_enabled"])
 
-    def test_ready(self):
+    @patch("app.database_ready", return_value=True)
+    def test_ready(self, check):
+        self.assertTrue(ready()["database_connected"])
         self.assertFalse(ready()["webhook_enabled"])
         self.assertFalse(ready()["mcp_enabled"])
+
+    @patch("app.database_ready", return_value=False)
+    def test_database_unavailable(self, check):
+        self.assertEqual(ready().status_code, 503)
 
     def test_webhook_fails_closed(self):
         with self.assertRaises(HTTPException) as ctx:
