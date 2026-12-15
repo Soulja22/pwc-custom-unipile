@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from database import migrate, database_ready, store_event, migrate_subscriptions, subscription_schema_ready
 from webhooks import verify, normalize, MAX_BODY
-from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled
+from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled, events_enabled
 
 @asynccontextmanager
 async def lifespan(app):
@@ -35,7 +35,7 @@ def health():
 def ready():
     if not database_ready():
         return JSONResponse(status_code=503, content={"status": "database_not_ready", "database_connected": False, "webhook_enabled": False, "mcp_enabled": False})
-    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False, "mcp_discovery_enabled": mcp_discovery_enabled(), "subscription_schema_ready": subscription_schema_ready()}
+    return {"status": "database_ready", "database_connected": True, "webhook_enabled": bool(configured()), "mcp_enabled": False, "mcp_discovery_enabled": mcp_discovery_enabled(), "subscription_schema_ready": subscription_schema_ready(), "mcp_events_configured": events_enabled()}
 
 @app.post("/webhooks/unipile")
 async def webhook(request: Request):
