@@ -102,12 +102,33 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
                 ("pwc_get_reply_status","Read persistent reply status for the authorised pilot chat.")]:
                 result["tools"].append({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":list(properties),"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
             result["tools"].append({"name":"pwc_send_conversation_reply","description":"Send one authorised reply in the controlled pilot chat only. Requires write permission and enabled sending. Never retry uncertain delivery.","inputSchema":{"type":"object","properties":{**properties,"text":{"type":"string","maxLength":1800}},"required":["conversation_id","message_id","text"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True}})
+        if context_enabled():
+            result["tools"].append({"name":"pwc_get_conversation_policy","description":"Read persistent pause and opt-out policy for a verified personal LinkedIn conversation. An unblocked policy is not permission to send; check history, consent and provider restrictions separately.","inputSchema":{"type":"object","properties":{"conversation_id":{"type":"string","maxLength":1024}},"required":["conversation_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
         if policy_admin_enabled():
             result["tools"].append({"name":"pwc_set_conversation_pause","description":"Operator-only pause or resume of automatic replies. Explicit human instruction required. Resuming never clears recipient opt-outs.","inputSchema":{"type":"object","properties":{"conversation_id":{"type":"string","maxLength":1024},"paused":{"type":"boolean"}},"required":["conversation_id","paused"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}})
         if os.getenv("MCP_AUTH_MODE","oauth")=="oauth":
             for tool in result["tools"]:
                 tool["securitySchemes"]=[{"type":"oauth2","scopes":[oauth_resource.SCOPE]+([oauth_resource.WRITE_SCOPE] if tool["name"]=="pwc_send_conversation_reply" else [oauth_resource.POLICY_SCOPE] if tool["name"]=="pwc_set_conversation_pause" else [])}]
                 tool["_meta"]={"securitySchemes":tool["securitySchemes"]}
+    elif method=="tools/call" and context_enabled() and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_conversation_policy":
+        import json
+        args=req["params"].get("arguments")
+        try:
+            if oauth_resource.SCOPE not in scopes or not isinstance(args,dict) or set(args)!={"conversation_id"}:
+                raise ValueError("Invalid policy arguments")
+            chat=args["conversation_id"]
+            if not isinstance(chat,str) or not 0<len(chat)<=1024 or not chat.startswith("CLASSIC_2-"):
+                raise ValueError("Invalid conversation")
+            if os.getenv("MCP_ACCOUNT_WIDE_ENABLED","").lower()!="true" and chat!=os.getenv("UNIPILE_TEST_CHAT_ID"):
+                raise ValueError("Outside configured scope")
+            from event_worker import personal_chat
+            account=os.environ["UNIPILE_ACCOUNT_ID"]
+            if not personal_chat(account,chat):
+                raise ValueError("Provider scope invalid")
+            reason=block_reason(account,chat)
+            result={"content":[{"type":"text","text":json.dumps({"policy_clear":reason is None,"block_reason":reason,"send_authorized":False})}]}
+        except Exception:
+            result={"isError":True,"content":[{"type":"text","text":"Conversation policy unavailable; do not send."}]}
     elif method=="tools/call" and policy_admin_enabled() and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_set_conversation_pause":
         import json
         args=req["params"].get("arguments")
