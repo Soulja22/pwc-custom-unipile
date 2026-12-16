@@ -49,7 +49,15 @@ def verify_claims(token):
     scopes=claims.get("scope","")
     if not isinstance(scopes,str) or SCOPE not in scopes.split():
         raise ValueError("Scope not authorised")
-    return claims["sub"], frozenset(scopes.split())
+    granted=set(scopes.split())
+    operator=os.getenv("MCP_POLICY_OPERATOR_CLIENT_ID","").strip()
+    client=claims.get("azp")
+    # Only a signed token issued to the dedicated operator client can manage policy.
+    if not operator or client!=operator:
+        granted.discard(POLICY_SCOPE)
+    else:
+        granted.discard(WRITE_SCOPE)
+    return claims["sub"], frozenset(granted)
 
 def verify(token):
     return verify_claims(token)[0]
