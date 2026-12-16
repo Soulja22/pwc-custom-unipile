@@ -3,6 +3,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import os
 import json
 import secrets
 import time
@@ -10,12 +11,24 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 EVENT = "messaging.inbound.received"
+ACCOUNT_SCOPE = "*"
+
+def account_events_enabled():
+    return os.getenv("MCP_ACCOUNT_EVENTS_ENABLED", "").lower() == "true" and os.getenv("MCP_ACCOUNT_WIDE_ENABLED", "").lower() == "true"
+
+def requested_scope(params, test_chat):
+    args = params.get("arguments") if isinstance(params, dict) else None
+    if test_chat and args == {"conversation_id": test_chat}:
+        return test_chat
+    if account_events_enabled() and args == {"conversation_id": ACCOUNT_SCOPE}:
+        return ACCOUNT_SCOPE
+    raise ValueError("Invalid event scope")
 
 def definition():
     fields = {"conversation_id":{"type":"string"}, "message_id":{"type":"string"}}
-    return {"name":EVENT,"description":"New inbound message metadata in the authorised test conversation.",
+    return {"name":EVENT,"description":("New inbound personal LinkedIn message metadata in the authorised account; use conversation_id=* for account-wide events." if account_events_enabled() else "New inbound message metadata in the authorised test conversation."),
             "delivery":["webhook"],
-            "inputSchema":{"type":"object","properties":{"conversation_id":fields["conversation_id"]},
+            "inputSchema":{"type":"object","properties":{"conversation_id":dict(fields["conversation_id"], description="Use the exact test conversation ID" + (" or * for account-wide personal events" if account_events_enabled() else ""))},
                            "required":["conversation_id"],"additionalProperties":False},
             "payloadSchema":{"type":"object","properties":fields,"required":list(fields),"additionalProperties":False}}
 
