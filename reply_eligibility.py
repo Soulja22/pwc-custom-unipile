@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 from conversation_context import fetch, get_context
 from reply_ledger import status_for
-from conversation_policy import block_reason, record_opt_out
+from conversation_policy import block_reason
 
 SIGNATURE="Dr Daniel Moses\nFounder, Property Wealth Corp."
 OPT_OUT=re.compile(r"\b(?:unsubscribe|opt[ -]?out|stop (?:messaging|contacting|sending)|do not contact|don't contact|not interested|leave me alone)\b",re.I)
@@ -61,10 +61,6 @@ def eligibility(chat,message,*,now=None):
     if not trigger["text"].strip() or trigger["text_truncated"] or any(m["text_truncated"] for m in recent):
         return {"eligible":False,"reason":"incomplete_text"}
     if any(OPT_OUT.search(m["text"]) for m in recent if m["direction"]=="inbound"):
-        try:
-            record_opt_out(account,chat)
-        except Exception:
-            return {"eligible":False,"reason":"policy_unavailable"}
         return {"eligible":False,"reason":"opt_out_review"}
     if SENSITIVE.search(trigger["text"]):
         return {"eligible":False,"reason":"sensitive_review"}
