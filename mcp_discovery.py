@@ -15,7 +15,7 @@ from reply_ledger import status_for
 from conversation_policy import set_paused, block_reason
 
 def policy_admin_enabled():
-    return context_enabled() and os.getenv("MCP_POLICY_ADMIN_ENABLED","").lower()=="true"
+    return context_enabled() and oauth_resource.policy_operator_configured() and os.getenv("MCP_POLICY_ADMIN_ENABLED","").lower()=="true"
 from fastapi.responses import Response
 
 def context_enabled():

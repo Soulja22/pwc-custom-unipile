@@ -32,3 +32,27 @@ class OAuthTests(unittest.TestCase):
     @patch.dict(os.environ,{},clear=True)
     def test_missing_config(self):
         self.assertFalse(auth.configured())
+
+    @patch.dict(os.environ,{**ENV,"MCP_POLICY_OPERATOR_CLIENT_ID":"dedicated-operator"},clear=True)
+    def test_signed_client_scope_isolation(self):
+        with patch.object(auth,"jwks") as client:
+            client.return_value.get_signing_key_from_jwt.return_value=SimpleNamespace(key=self.key.public_key())
+            scopes=" ".join((auth.SCOPE,auth.WRITE_SCOPE,auth.POLICY_SCOPE))
+            for azp in ("chatgpt-agent","unknown-client",None):
+                with self.subTest(azp=azp):
+                    _,granted=auth.verify_claims(self.token(azp=azp,scope=scopes))
+                    self.assertNotIn(auth.POLICY_SCOPE,granted)
+                    self.assertIn(auth.WRITE_SCOPE,granted)
+            _,granted=auth.verify_claims(self.token(azp="dedicated-operator",scope=scopes))
+            self.assertIn(auth.POLICY_SCOPE,granted)
+            self.assertNotIn(auth.WRITE_SCOPE,granted)
+            _,granted=auth.verify_claims(self.token(azp="dedicated-operator",scope=auth.SCOPE))
+            self.assertNotIn(auth.POLICY_SCOPE,granted)
+
+    @patch.dict(os.environ,{**ENV,"MCP_POLICY_ADMIN_ENABLED":"true"},clear=True)
+    def test_missing_operator_identity_fails_closed(self):
+        with patch.object(auth,"jwks") as client:
+            client.return_value.get_signing_key_from_jwt.return_value=SimpleNamespace(key=self.key.public_key())
+            _,granted=auth.verify_claims(self.token(azp="dedicated-operator",scope=auth.SCOPE+" "+auth.POLICY_SCOPE))
+            self.assertNotIn(auth.POLICY_SCOPE,granted)
+            self.assertNotIn(auth.POLICY_SCOPE,auth.metadata()["scopes_supported"])

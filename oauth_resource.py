@@ -31,9 +31,12 @@ def configured():
 def jwks(url):
     return PyJWKClient(url,cache_jwk_set=True,lifespan=300,timeout=5)
 
+def policy_operator_configured():
+    return bool(os.getenv("MCP_POLICY_OPERATOR_CLIENT_ID","").strip())
+
 def metadata():
     c=config()
-    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE,WRITE_SCOPE]+([POLICY_SCOPE] if os.getenv("MCP_POLICY_ADMIN_ENABLED","").lower()=="true" else []),"bearer_methods_supported":["header"]}
+    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE,WRITE_SCOPE]+([POLICY_SCOPE] if policy_operator_configured() and os.getenv("MCP_POLICY_ADMIN_ENABLED","").lower()=="true" else []),"bearer_methods_supported":["header"]}
 
 def verify_claims(token):
     c=config()
@@ -49,7 +52,15 @@ def verify_claims(token):
     scopes=claims.get("scope","")
     if not isinstance(scopes,str) or SCOPE not in scopes.split():
         raise ValueError("Scope not authorised")
-    return claims["sub"], frozenset(scopes.split())
+    granted=set(scopes.split())
+    operator=os.getenv("MCP_POLICY_OPERATOR_CLIENT_ID","").strip()
+    client=claims.get("azp")
+    # Only a signed token issued to the dedicated operator client can manage policy.
+    if not operator or client!=operator:
+        granted.discard(POLICY_SCOPE)
+    else:
+        granted.discard(WRITE_SCOPE)
+    return claims["sub"], frozenset(granted)
 
 def verify(token):
     return verify_claims(token)[0]
