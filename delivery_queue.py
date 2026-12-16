@@ -6,6 +6,7 @@ def enqueue_new_messages():
     # Only events received after the current subscription registration are eligible.
     # Older or answered messages are not replayed.
     with connection() as conn:
+        # Preserve message deduplication when migrating between subscription scopes.
         return conn.execute("""INSERT INTO pwc_mcp_deliveries
           (subscription_id,account_id,message_id,event_id)
           SELECT DISTINCT ON (s.subscription_id,e.account_id,e.message_id)
@@ -21,6 +22,9 @@ def enqueue_new_messages():
               SELECT 1 FROM pwc_mcp_subscriptions t WHERE t.account_id=s.account_id
                 AND t.conversation_id=e.conversation_id AND t.active AND t.expires_at>now()
             )))
+            AND NOT EXISTS (SELECT 1 FROM pwc_mcp_deliveries prior
+              WHERE prior.account_id=e.account_id AND prior.message_id=e.message_id
+              AND prior.subscription_id<>s.subscription_id AND prior.status IN ('delivered','leased','pending'))
             AND (c.last_outbound_at IS NULL OR c.last_outbound_at<e.occurred_at)
           ORDER BY s.subscription_id,e.account_id,e.message_id,e.received_at,e.event_id
           ON CONFLICT (subscription_id,account_id,message_id) DO NOTHING""",(account_events_enabled(),)).rowcount
