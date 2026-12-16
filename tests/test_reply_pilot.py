@@ -31,8 +31,8 @@ class ReplyPilotTests(unittest.TestCase):
     def test_pilot_outcomes(self):
         context={"webhook_recorded":True,"provider_verified":True,"newer_outbound_observed":False,
                  "trigger":{"timestamp":"2026-12-16T12:00:00+00:00"},
-                 "recent_messages":[{"message_id":"m1","timestamp":"2026-12-16T12:00:00+00:00"}]}
-        with patch.dict(os.environ,{"UNIPILE_ACCOUNT_ID":"acc_test"}), patch.object(transport,"sending_enabled",return_value=True), patch.object(transport,"scope_allowed",return_value=True), patch.object(transport,"eligibility",return_value={"eligible":True}), patch.object(transport,"reserve",return_value=True), patch.object(transport,"get_context",return_value=context), patch.object(transport,"transition",return_value=True) as transition, patch.object(transport,"submit") as send:
+                 "recent_messages":[{"message_id":"m1","timestamp":"2026-12-16T12:00:00+00:00","direction":"inbound","text":"Please share a booking link."}]}
+        with patch.dict(os.environ,{"UNIPILE_ACCOUNT_ID":"acc_test"}), patch.object(transport,"sending_enabled",return_value=True), patch.object(transport,"scope_allowed",return_value=True), patch.object(transport,"eligibility",return_value={"eligible":True}), patch.object(transport,"reserve",return_value=True), patch.object(transport,"get_context",return_value=context), patch.object(transport,"block_reason",return_value=None), patch.object(transport,"transition",return_value=True) as transition, patch.object(transport,"submit") as send:
             send.side_effect=TimeoutError()
             self.assertEqual(transport.send_reply(CHAT,"m1",TEXT)["status"],"uncertain")
             send.assert_called_once()
