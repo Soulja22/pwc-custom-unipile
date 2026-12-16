@@ -13,6 +13,15 @@ def migrate_policy():
         )""")
         conn.execute("INSERT INTO pwc_schema_migrations(version) VALUES (4) ON CONFLICT DO NOTHING")
         conn.execute("CREATE INDEX IF NOT EXISTS pwc_outbound_takeover_idx ON pwc_webhook_events(account_id,conversation_id,occurred_at DESC) WHERE direction IN ('outbound','unknown')")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pwc_outbound_attribution (
+            account_id text NOT NULL, conversation_id text NOT NULL,
+            message_id text NOT NULL, origin text NOT NULL CHECK (origin IN ('automated','human')),
+            evidence text NOT NULL CHECK (evidence IN ('verified_bridge_send','verified_human_source')),
+            recorded_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(account_id,conversation_id,message_id),
+            CHECK ((origin='automated' AND evidence='verified_bridge_send') OR
+                   (origin='human' AND evidence='verified_human_source'))
+        )""")
         conn.execute("INSERT INTO pwc_schema_migrations(version) VALUES (5) ON CONFLICT DO NOTHING")
 
 
@@ -28,6 +37,13 @@ def blocked_in_transaction(conn,account,chat):
     if row and row[0]:
         return "operator_paused"
     if takeover_enabled():
+        human=conn.execute("""SELECT 1 FROM pwc_webhook_events e
+            JOIN pwc_outbound_attribution a USING(account_id,conversation_id,message_id)
+            WHERE e.account_id=%s AND e.conversation_id=%s AND e.direction='outbound'
+              AND a.origin='human' AND e.occurred_at > now()-interval '24 hours'
+            LIMIT 1""",(account,chat)).fetchone()
+        if human:
+            return "human_takeover_24h"
         # Unattributed outbound activity is not proof of human origin.
         # Fail closed until attribution or expiry; known MCP reply IDs are exempt.
         row=conn.execute("""SELECT 1 FROM pwc_webhook_events e
@@ -37,6 +53,9 @@ def blocked_in_transaction(conn,account,chat):
               AND NOT EXISTS (SELECT 1 FROM pwc_reply_attempts r
                 WHERE r.account_id=e.account_id AND r.conversation_id=e.conversation_id
                   AND r.provider_message_id=e.message_id AND r.status IN ('accepted','verified'))
+              AND NOT EXISTS (SELECT 1 FROM pwc_outbound_attribution a
+                WHERE a.account_id=e.account_id AND a.conversation_id=e.conversation_id
+                  AND a.message_id=e.message_id AND a.origin='automated')
             LIMIT 1""",(account,chat)).fetchone()
         if row:
             return "outbound_origin_unverified"
