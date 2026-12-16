@@ -28,6 +28,14 @@ def save_verified_subscription(params, principal, account, chat, host):
     expiry = datetime.now(timezone.utc) + timedelta(milliseconds=ttl)
     encrypted = encrypt_secret(delivery["secret"])
     with connection() as conn:
+        # Serialize registration for this account; do not allow overlapping active callbacks.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account,))
+        conflict=conn.execute("""SELECT 1 FROM pwc_mcp_subscriptions
+            WHERE account_id=%s AND subscription_id<>%s AND active AND expires_at>now()
+              AND (conversation_id=%s OR conversation_id='*' OR %s='*') LIMIT 1
+        """,(account,sid,chat,chat)).fetchone()
+        if conflict:
+            raise ValueError("overlapping_subscription")
         conn.execute("""INSERT INTO pwc_mcp_subscriptions
             (subscription_id,account_id,conversation_id,callback_url,encrypted_secret,expires_at,active)
             VALUES (%s,%s,%s,%s,%s,%s,true)
