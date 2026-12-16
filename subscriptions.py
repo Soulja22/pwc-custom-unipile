@@ -33,7 +33,7 @@ def save_verified_subscription(params, principal, account, chat, host):
             VALUES (%s,%s,%s,%s,%s,%s,true)
             ON CONFLICT (subscription_id) DO UPDATE SET
             encrypted_secret=EXCLUDED.encrypted_secret,expires_at=EXCLUDED.expires_at,
-            active=true,created_at=now()
+            active=true,created_at=CASE WHEN pwc_mcp_subscriptions.active AND pwc_mcp_subscriptions.expires_at>now() THEN pwc_mcp_subscriptions.created_at ELSE now() END
             WHERE pwc_mcp_subscriptions.account_id=EXCLUDED.account_id
             AND pwc_mcp_subscriptions.conversation_id=EXCLUDED.conversation_id
             AND pwc_mcp_subscriptions.callback_url=EXCLUDED.callback_url
