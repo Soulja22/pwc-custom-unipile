@@ -58,6 +58,8 @@ async def lifespan(app):
 
 app = FastAPI(title="PWC Messaging Bridge", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.include_router(mcp_router)
+from operator_console import router as operator_router
+app.include_router(operator_router)
 
 def configured():
     return os.environ.get("WEBHOOK_ENABLED", "").lower() == "true" and all(
