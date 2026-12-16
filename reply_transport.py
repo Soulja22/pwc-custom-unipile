@@ -12,7 +12,7 @@ def submit(account,chat,text):
     if not sending_enabled() or not scope_allowed(chat) or account!=os.getenv("UNIPILE_ACCOUNT_ID"):
         raise ValueError("sending_disabled_or_scope")
     key=os.environ["UNIPILE_API_KEY"]
-    path=quote(account,safe="")+"/chats/"+quote(chat,safe="")+"/messages"
+    path=quote(account,safe="")+"/chats/"+quote(chat,safe="")+"/messages/send"
     req=Request("https://api.unipile.com/v2/"+path,
                 data=json.dumps({"text":text}).encode("utf-8"),
                 headers={"X-API-KEY":key,"Accept":"application/json","Content-Type":"application/json"},
