@@ -51,11 +51,20 @@ def transition(account,chat,message,expected,status,provider_id=None):
     if status in ('accepted','verified') and not provider_id:
         raise ValueError("Missing provider message ID")
     with connection() as conn:
-        return conn.execute("""UPDATE pwc_reply_attempts SET status=%s,
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account+":"+chat,))
+        row=conn.execute("""UPDATE pwc_reply_attempts SET status=%s,
           provider_message_id=COALESCE(%s,provider_message_id),updated_at=now()
           WHERE account_id=%s AND conversation_id=%s AND inbound_message_id=%s
           AND status=%s RETURNING inbound_message_id""",
-          (status,provider_id,account,chat,message,expected)).fetchone() is not None
+          (status,provider_id,account,chat,message,expected)).fetchone()
+        if row and status=="verified":
+            # Only provider-readback-verified bridge messages are registered here.
+            conn.execute("""INSERT INTO pwc_outbound_attribution
+              (account_id,conversation_id,message_id,origin,evidence)
+              VALUES (%s,%s,%s,'automated','verified_bridge_send')
+              ON CONFLICT(account_id,conversation_id,message_id) DO NOTHING""",
+              (account,chat,provider_id))
+        return row is not None
 
 def status_for(account,chat,message):
     with connection() as conn:
