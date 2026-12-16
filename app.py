@@ -80,7 +80,7 @@ async def webhook(request: Request):
     if not verify(raw, request.headers.get("unipile-signature"), os.environ["UNIPILE_WEBHOOK_SECRET"]):
         raise HTTPException(status_code=401, detail="Invalid signature")
     try:
-        event = normalize(raw, os.environ["UNIPILE_ACCOUNT_ID"], os.environ["UNIPILE_TEST_CHAT_ID"])
+        event = normalize(raw, os.environ["UNIPILE_ACCOUNT_ID"], None if os.getenv("MCP_ACCOUNT_WIDE_ENABLED","").lower()=="true" else os.environ["UNIPILE_TEST_CHAT_ID"])
     except (ValueError, TypeError, OverflowError, RecursionError):
         raise HTTPException(status_code=400, detail="Invalid event") from None
     if event is None:
