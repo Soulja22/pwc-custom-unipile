@@ -51,8 +51,9 @@ def normalize(raw, account, chat):
     payload = event.get("payload")
     if not isinstance(payload, dict):
         raise ValueError("Invalid payload")
-    if payload.get("chat_id") != chat:
+    if chat is not None and payload.get("chat_id") != chat:
         return None
+    chat = identifier(payload.get("chat_id"))
     sender = payload.get("is_sender")
     direction = "outbound" if sender is True else "inbound" if sender is False else "unknown"
     if payload.get("is_hidden") is True or payload.get("is_deleted") is True:
