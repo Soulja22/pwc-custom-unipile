@@ -35,3 +35,18 @@ class PolicyPostgresTests(unittest.TestCase):
         self.event()
         set_paused(self.account,self.chat,False)
         self.assertEqual(block_reason(self.account,self.chat),"persistent_opt_out")
+
+    def test_optout_without_subscription_and_after_manual_reply(self):
+        token=uuid.uuid4().hex
+        now=datetime.now(timezone.utc)
+        store_event((self.account,"manual-"+token,"message.new",now,self.chat,"manual-"+token,"outbound"))
+        event=(self.account,token,"message.new",now,self.chat,token,"inbound")
+        self.assertEqual(store_event(event,opt_out=True),"recorded")
+        self.assertEqual(block_reason(self.account,self.chat),"persistent_opt_out")
+        self.assertEqual(store_event(event,opt_out=True),"duplicate")
+        self.assertEqual(block_reason(self.account,self.chat),"persistent_opt_out")
+
+    def test_outbound_text_cannot_record_recipient_optout(self):
+        token=uuid.uuid4().hex
+        store_event((self.account,token,"message.new",datetime.now(timezone.utc),self.chat,token,"outbound"),opt_out=True)
+        self.assertIsNone(block_reason(self.account,self.chat))
