@@ -46,7 +46,7 @@ def database_ready():
         return False
 
 
-def store_event(event):
+def store_event(event, *, opt_out=False):
     """Persist one scoped event and conservative conversation state atomically."""
     account, event_id, event_type, occurred, chat, message_id, direction = event
     with connection() as conn:
@@ -58,6 +58,11 @@ def store_event(event):
         """, event).fetchone()
         if row is None:
             return "duplicate"
+        if opt_out and direction == "inbound":
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account+":"+chat,))
+            conn.execute("""INSERT INTO pwc_conversation_policy(account_id,conversation_id,opted_out)
+                VALUES (%s,%s,true) ON CONFLICT(account_id,conversation_id) DO UPDATE
+                SET opted_out=true,updated_at=now()""",(account,chat))
         # Serialize per conversation and keep the latest observed timestamps.
         # Unknown direction is treated as outbound for conservative suppression.
         inbound = occurred if direction == "inbound" else None
