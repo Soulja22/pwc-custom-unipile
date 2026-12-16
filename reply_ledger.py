@@ -1,6 +1,7 @@
 """Persistent reply reservations. No provider writes or automatic retries."""
 import hashlib
 from database import connection
+from conversation_policy import blocked_in_transaction
 
 def migrate_replies():
     with connection() as conn:
@@ -23,6 +24,8 @@ def reserve(account,chat,message,text):
     digest=hashlib.sha256(text.encode("utf-8")).hexdigest()
     with connection() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account+":"+chat,))
+        if blocked_in_transaction(conn,account,chat):
+            return False
         event=conn.execute("""SELECT occurred_at FROM pwc_webhook_events
           WHERE account_id=%s AND conversation_id=%s AND message_id=%s
           AND direction='inbound' ORDER BY occurred_at DESC LIMIT 1""",(account,chat,message)).fetchone()
