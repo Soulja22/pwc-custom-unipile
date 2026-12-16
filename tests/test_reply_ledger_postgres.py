@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from database import connection,migrate,store_event
 from reply_ledger import migrate_replies,reserve,transition,status_for
+from conversation_policy import migrate_policy
 
 @unittest.skipUnless(os.getenv("PWC_TEST_DATABASE_URL"),"Isolated PostgreSQL required")
 class ReplyLedgerTests(unittest.TestCase):
@@ -15,6 +16,7 @@ class ReplyLedgerTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         migrate()
         migrate_replies()
+        migrate_policy()
         self.account="reply-test-"+uuid.uuid4().hex
         self.chat="CLASSIC_2-test"
         self.now=datetime.now(timezone.utc)
