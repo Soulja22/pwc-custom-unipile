@@ -9,7 +9,7 @@ from subscriptions import cipher, cancel_subscription
 from event_worker import verify_and_register
 from conversation_context import get_context
 import oauth_resource
-from reply_eligibility import eligibility, sending_enabled, scope_allowed
+from reply_eligibility import eligibility, sending_enabled, scope_allowed, account_replies_enabled
 from reply_transport import send_reply
 from reply_ledger import status_for
 from conversation_policy import set_paused, block_reason
@@ -98,10 +98,10 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
         if context_enabled():
             properties={"conversation_id":{"type":"string"},"message_id":{"type":"string"}}
             for name,description in [
-                ("pwc_validate_reply_eligibility","Read-only eligibility check for the authorised pilot chat."),
-                ("pwc_get_reply_status","Read persistent reply status for the authorised pilot chat.")]:
+                ("pwc_validate_reply_eligibility","Read-only eligibility check for an authorised personal LinkedIn conversation within the configured reply scope."),
+                ("pwc_get_reply_status","Read persistent reply status within the configured reply scope.")]:
                 result["tools"].append({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":list(properties),"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
-            result["tools"].append({"name":"pwc_send_conversation_reply","description":"Send one authorised reply in the controlled pilot chat only. Requires write permission and enabled sending. Never retry uncertain delivery.","inputSchema":{"type":"object","properties":{**properties,"text":{"type":"string","maxLength":1800}},"required":["conversation_id","message_id","text"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True}})
+            result["tools"].append({"name":"pwc_send_conversation_reply","description":"Send one authorised reply to a fresh verified inbound message within the configured personal LinkedIn reply scope. Requires write permission and enabled sending. Never retry uncertain delivery.","inputSchema":{"type":"object","properties":{**properties,"text":{"type":"string","maxLength":1800}},"required":["conversation_id","message_id","text"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True}})
         if context_enabled():
             result["tools"].append({"name":"pwc_get_conversation_policy","description":"Read persistent pause and opt-out policy for a verified personal LinkedIn conversation. An unblocked policy is not permission to send; check history, consent and provider restrictions separately.","inputSchema":{"type":"object","properties":{"conversation_id":{"type":"string","maxLength":1024}},"required":["conversation_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
         if policy_admin_enabled():
@@ -160,7 +160,7 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
         chat,message=args["conversation_id"],args["message_id"]
         try:
             if not scope_allowed(chat) or not isinstance(message,str) or not 0<len(message)<=512:
-                raise ValueError("outside pilot scope")
+                raise ValueError("outside configured reply scope")
             if name=="pwc_validate_reply_eligibility":
                 outcome=eligibility(chat,message)
             elif name=="pwc_get_reply_status":
@@ -199,7 +199,7 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
             db=bool(database_ready())
         except Exception:
             db=False
-        diagnostics={"callback_host_configured":bool(os.getenv("MCP_CALLBACK_HOST")),"subscription_encryption_ready":False,"active_subscriptions":None,"account_events_enabled":account_events_enabled(),"active_account_subscriptions":None,"delivery_enabled":os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"}
+        diagnostics={"callback_host_configured":bool(os.getenv("MCP_CALLBACK_HOST")),"subscription_encryption_ready":False,"active_subscriptions":None,"account_events_enabled":account_events_enabled(),"active_account_subscriptions":None,"account_subscription_created_at":None,"account_subscription_expires_at":None,"account_reply_enabled":account_replies_enabled(),"delivery_enabled":os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"}
         try:
             cipher()
             diagnostics["subscription_encryption_ready"]=True
@@ -213,6 +213,10 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
                     diagnostics["active_subscriptions"]=int(row[0])
                     row=conn.execute("SELECT count(*) FROM pwc_mcp_subscriptions WHERE active AND expires_at>now() AND account_id=%s AND conversation_id=%s", (os.getenv("UNIPILE_ACCOUNT_ID"),"*")).fetchone()
                     diagnostics["active_account_subscriptions"]=int(row[0])
+                    row=conn.execute("SELECT min(created_at),max(expires_at) FROM pwc_mcp_subscriptions WHERE active AND expires_at>now() AND account_id=%s AND conversation_id=%s",(os.getenv("UNIPILE_ACCOUNT_ID"),"*")).fetchone()
+                    if row and row[0] and row[1]:
+                        diagnostics["account_subscription_created_at"]=row[0].isoformat()
+                        diagnostics["account_subscription_expires_at"]=row[1].isoformat()
             except Exception:
                 pass
         result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":sending_enabled(),**diagnostics})}]}

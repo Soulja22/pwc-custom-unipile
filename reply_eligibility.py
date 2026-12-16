@@ -14,8 +14,15 @@ SENSITIVE=re.compile(r"\b(?:password|bank details|legal advice|financial advice|
 def sending_enabled():
     return os.getenv("MCP_REPLY_ENABLED","").lower()=="true" and os.getenv("MCP_AUTH_MODE","oauth")=="oauth"
 
+def account_replies_enabled():
+    return (os.getenv("MCP_ACCOUNT_REPLY_ENABLED","").lower()=="true"
+            and os.getenv("MCP_ACCOUNT_WIDE_ENABLED","").lower()=="true"
+            and os.getenv("MCP_ACCOUNT_EVENTS_ENABLED","").lower()=="true")
+
 def scope_allowed(chat):
-    return isinstance(chat,str) and 0<len(chat)<=1024 and chat.startswith("CLASSIC_2-") and chat==os.getenv("UNIPILE_TEST_CHAT_ID") and bool(os.getenv("UNIPILE_ACCOUNT_ID"))
+    return (isinstance(chat,str) and 0<len(chat)<=1024 and chat.startswith("CLASSIC_2-")
+            and bool(os.getenv("UNIPILE_ACCOUNT_ID"))
+            and (chat==os.getenv("UNIPILE_TEST_CHAT_ID") or account_replies_enabled()))
 
 def validate_text(text):
     if not isinstance(text,str) or not 1<=len(text)<=1800 or not text.endswith("\n\n"+SIGNATURE):
