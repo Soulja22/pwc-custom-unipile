@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 SCOPE="pwc.linkedin.read"
 WRITE_SCOPE="pwc.linkedin.write"
+POLICY_SCOPE="pwc.linkedin.policy.manage"
 KEYS=("MCP_OAUTH_ISSUER","MCP_OAUTH_JWKS_URL","MCP_OAUTH_RESOURCE","MCP_OAUTH_ALLOWED_SUBJECT")
 
 def config():
@@ -32,7 +33,7 @@ def jwks(url):
 
 def metadata():
     c=config()
-    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE,WRITE_SCOPE],"bearer_methods_supported":["header"]}
+    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE,WRITE_SCOPE]+([POLICY_SCOPE] if os.getenv("MCP_POLICY_ADMIN_ENABLED","").lower()=="true" else []),"bearer_methods_supported":["header"]}
 
 def verify_claims(token):
     c=config()

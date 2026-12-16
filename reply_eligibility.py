@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 from conversation_context import fetch, get_context
 from reply_ledger import status_for
+from conversation_policy import block_reason
 
 SIGNATURE="Dr Daniel Moses\nFounder, Property Wealth Corp."
 OPT_OUT=re.compile(r"\b(?:unsubscribe|opt[ -]?out|stop (?:messaging|contacting|sending)|do not contact|don't contact|not interested|leave me alone)\b",re.I)
@@ -31,6 +32,12 @@ def eligibility(chat,message,*,now=None):
     if not isinstance(message,str) or not 0<len(message)<=512:
         return {"eligible":False,"reason":"invalid_message"}
     account=os.environ["UNIPILE_ACCOUNT_ID"]
+    try:
+        blocked=block_reason(account,chat)
+    except Exception:
+        return {"eligible":False,"reason":"policy_unavailable"}
+    if blocked:
+        return {"eligible":False,"reason":blocked}
     if status_for(account,chat,message)["status"]!="not_reserved":
         return {"eligible":False,"reason":"already_reserved"}
     item=fetch(quote(account,safe="")+"/chats/"+quote(chat,safe=""))

@@ -7,12 +7,14 @@ from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from database import migrate, database_ready, store_event, migrate_subscriptions, subscription_schema_ready
-from webhooks import verify, normalize, MAX_BODY
+from webhooks import verify, normalize, MAX_BODY, unique_keys
+import json
 from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled, events_enabled
 
 from event_worker import tick
 from reply_ledger import migrate_replies
-from reply_eligibility import sending_enabled
+from conversation_policy import migrate_policy
+from reply_eligibility import sending_enabled, OPT_OUT
 
 def worker_configured():
     return events_enabled() and os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"
@@ -39,6 +41,7 @@ async def lifespan(app):
             migrated = True
             try:
                 await run_in_threadpool(migrate_replies)
+                await run_in_threadpool(migrate_policy)
             except Exception:
                 logging.getLogger(__name__).error("Reply migration failed; reply ledger unavailable")
         except Exception:
@@ -92,7 +95,14 @@ async def webhook(request: Request):
     if event is None:
         return {"received": True, "result": "ignored"}
     try:
-        result = await run_in_threadpool(store_event, event)
+        # Only inspect authenticated, normalized inbound personal-chat events.
+        # Persist the suppression flag atomically with the event; never store text.
+        opt_out = False
+        if event[6] == "inbound" and event[4].startswith("CLASSIC_2-"):
+            payload = json.loads(raw, object_pairs_hook=unique_keys)["payload"]
+            text = payload.get("text")
+            opt_out = isinstance(text, str) and bool(OPT_OUT.search(text))
+        result = await run_in_threadpool(store_event, event, opt_out=opt_out)
     except Exception:
         logging.getLogger(__name__).error("Webhook metadata persistence failed")
         raise HTTPException(status_code=503, detail="Storage unavailable") from None

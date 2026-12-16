@@ -1,6 +1,7 @@
 """Persistent reply reservations. No provider writes or automatic retries."""
 import hashlib
 from database import connection
+from conversation_policy import blocked_in_transaction
 
 def migrate_replies():
     with connection() as conn:
@@ -23,6 +24,8 @@ def reserve(account,chat,message,text):
     digest=hashlib.sha256(text.encode("utf-8")).hexdigest()
     with connection() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account+":"+chat,))
+        if blocked_in_transaction(conn,account,chat):
+            return False
         event=conn.execute("""SELECT occurred_at FROM pwc_webhook_events
           WHERE account_id=%s AND conversation_id=%s AND message_id=%s
           AND direction='inbound' ORDER BY occurred_at DESC LIMIT 1""",(account,chat,message)).fetchone()
@@ -60,3 +63,27 @@ def status_for(account,chat,message):
           WHERE account_id=%s AND conversation_id=%s AND inbound_message_id=%s""",
           (account,chat,message)).fetchone()
     return {"status":row[0],"provider_message_id":row[1],"updated_at":row[2].isoformat()} if row else {"status":"not_reserved"}
+
+
+def authorize_submission(account,chat,message):
+    """Serialize final authorization with policy changes, without a network call in the transaction.
+    An authorized in-flight request cannot be recalled by a subsequent pause.
+    """
+    with connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(account+":"+chat,))
+        if blocked_in_transaction(conn,account,chat):
+            return False
+        row=conn.execute("""SELECT 1 FROM pwc_reply_attempts r
+          JOIN pwc_webhook_events e ON e.account_id=r.account_id
+            AND e.conversation_id=r.conversation_id AND e.message_id=r.inbound_message_id
+          JOIN pwc_conversation_state c ON c.account_id=r.account_id AND c.conversation_id=r.conversation_id
+          WHERE r.account_id=%s AND r.conversation_id=%s AND r.inbound_message_id=%s
+            AND r.status='reserved' AND e.direction='inbound'
+            AND c.last_inbound_at=e.occurred_at
+            AND (c.last_outbound_at IS NULL OR c.last_outbound_at<e.occurred_at)
+          LIMIT 1""",(account,chat,message)).fetchone()
+        if not row:
+            return False
+        return conn.execute("""UPDATE pwc_reply_attempts SET updated_at=now()
+          WHERE account_id=%s AND conversation_id=%s AND inbound_message_id=%s AND status='reserved'
+          RETURNING inbound_message_id""",(account,chat,message)).fetchone() is not None

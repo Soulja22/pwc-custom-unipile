@@ -10,6 +10,8 @@ from database import connection
 from delivery_queue import claim, finish, enqueue_new_messages, cancel_stale
 from mcp_events import account_events_enabled
 from conversation_context import fetch, project
+from conversation_policy import record_opt_out
+from reply_eligibility import OPT_OUT
 from urllib.parse import quote
 from urllib.error import HTTPError, URLError
 
@@ -80,6 +82,8 @@ def tick():
             if not trigger or trigger['direction']!='inbound' or trigger['message_id']!=message:
                 finish(job,False)
                 return 'invalid_trigger'
+            if OPT_OUT.search(trigger["text"]):
+                record_opt_out(job[1],chat)
             if current_job(job) is None:
                 finish(job,False)
                 return 'stale'
