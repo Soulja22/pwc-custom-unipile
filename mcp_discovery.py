@@ -80,8 +80,17 @@ def dispatch(req, principal="pwc-staging"):
                 raise ValueError("Invalid arguments")
             context=get_context(args["conversation_id"],args["message_id"],args.get("limit",15))
             result={"content":[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]}
-        except Exception:
-            result={"isError":True,"content":[{"type":"text","text":"Context unavailable or outside authorised scope."}]}
+        except Exception as exc:
+            from urllib.error import HTTPError, URLError
+            import logging
+            known={"Unknown inbound message":"event_not_recorded","Invalid scope or arguments":"invalid_scope","Trigger no longer available":"trigger_mismatch","Unexpected message scope":"provider_scope_mismatch","Invalid provider response":"provider_schema_mismatch","Invalid message":"provider_message_invalid","Missing timezone":"provider_timestamp_invalid","Provider credentials missing":"provider_credentials_missing"}
+            code=known.get(str(exc),"context_internal_error") if isinstance(exc,(ValueError,RuntimeError)) else "context_internal_error"
+            if isinstance(exc,HTTPError):
+                code="provider_http_"+str(exc.code)
+            elif isinstance(exc,URLError):
+                code="provider_transport_error"
+            logging.getLogger("uvicorn.error").warning("Context retrieval failed: %s",code)
+            result={"isError":True,"content":[{"type":"text","text":"Context unavailable: "+code}]}
     elif method == "tools/call" and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_system_health":
         args=req["params"].get("arguments",{})
         if args != {}:
