@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 from conversation_context import NoRedirect, fetch, project, get_context
 from reply_eligibility import sending_enabled, scope_allowed, eligibility, validate_text
 from reply_ledger import reserve, transition, status_for
+from conversation_policy import block_reason, record_opt_out
+from reply_eligibility import OPT_OUT
 
 def submit(account,chat,text):
     if not sending_enabled() or not scope_allowed(chat) or account!=os.getenv("UNIPILE_ACCOUNT_ID"):
@@ -42,6 +44,11 @@ def send_reply(chat,message,text):
     try:
         fresh=get_context(chat,message,20)
         trigger=fresh["trigger"]
+        if any(OPT_OUT.search(m["text"]) for m in fresh["recent_messages"] if m["direction"]=="inbound"):
+            record_opt_out(account,chat)
+        if block_reason(account,chat):
+            transition(account,chat,message,"reserved","rejected")
+            return {"status":"blocked","reason":"conversation_policy"}
         if (not fresh["webhook_recorded"] or not fresh["provider_verified"] or fresh["newer_outbound_observed"]
             or not any(m["message_id"]==message for m in fresh["recent_messages"])
             or any(m["timestamp"]>trigger["timestamp"] for m in fresh["recent_messages"])
