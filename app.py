@@ -12,6 +12,7 @@ from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled
 
 from event_worker import tick
 from reply_ledger import migrate_replies
+from conversation_policy import migrate_policy
 from reply_eligibility import sending_enabled
 
 def worker_configured():
@@ -39,6 +40,7 @@ async def lifespan(app):
             migrated = True
             try:
                 await run_in_threadpool(migrate_replies)
+                await run_in_threadpool(migrate_policy)
             except Exception:
                 logging.getLogger(__name__).error("Reply migration failed; reply ledger unavailable")
         except Exception:
