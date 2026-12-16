@@ -2,7 +2,7 @@ name: Bridge tests
 on:
   pull_request:
   push:
-    branches: [staging/railway-bootstrap, feature/account-wide-events]
+    branches: [staging/railway-bootstrap, feature/account-wide-events, feature/secure-outbound-replies]
 permissions:
   contents: read
 jobs:
