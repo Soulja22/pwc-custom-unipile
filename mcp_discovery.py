@@ -118,7 +118,21 @@ def dispatch(req, principal="pwc-staging"):
             db=bool(database_ready())
         except Exception:
             db=False
-        result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":False})}]}
+        diagnostics={"callback_host_configured":bool(os.getenv("MCP_CALLBACK_HOST")),"subscription_encryption_ready":False,"active_subscriptions":None,"delivery_enabled":os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"}
+        try:
+            cipher()
+            diagnostics["subscription_encryption_ready"]=True
+        except (ValueError,RuntimeError):
+            pass
+        if db and os.getenv("MCP_AUTH_MODE","oauth")=="oauth":
+            try:
+                from database import connection
+                with connection() as conn:
+                    row=conn.execute("SELECT count(*) FROM pwc_mcp_subscriptions WHERE active AND expires_at>now() AND account_id=%s AND conversation_id=%s", (os.getenv("UNIPILE_ACCOUNT_ID"),os.getenv("UNIPILE_TEST_CHAT_ID"))).fetchone()
+                    diagnostics["active_subscriptions"]=int(row[0])
+            except Exception:
+                pass
+        result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":False,**diagnostics})}]}
     elif method == "ping":
         result = {}
     else:
