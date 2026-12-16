@@ -42,7 +42,9 @@ class ContextTests(unittest.TestCase):
         fetch.side_effect=[ITEM,{"data":[dict(ITEM,id="reply",is_sender=True,timestamp="2026-12-16T09:01:00Z"),ITEM]}]
         result=get_context("chat_test","msg_test")
         self.assertTrue(result["newer_outbound_observed"])
-        self.assertFalse(result["sending_enabled"])
+        self.assertNotIn("sending_enabled", result)
+        self.assertTrue(result["read_only"])
+        self.assertIn("Not evaluated", result["reply_authorization"])
         self.assertEqual(result["recent_messages"][0]["message_id"],"msg_test")
     @patch("mcp_discovery.context_enabled",return_value=False)
     def test_disabled_context(self,enabled):
