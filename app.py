@@ -11,6 +11,8 @@ from webhooks import verify, normalize, MAX_BODY
 from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled, events_enabled
 
 from event_worker import tick
+from reply_ledger import migrate_replies
+from reply_eligibility import sending_enabled
 
 def worker_configured():
     return events_enabled() and os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"
@@ -35,6 +37,10 @@ async def lifespan(app):
             await run_in_threadpool(migrate)
             await run_in_threadpool(migrate_subscriptions)
             migrated = True
+            try:
+                await run_in_threadpool(migrate_replies)
+            except Exception:
+                logging.getLogger(__name__).error("Reply migration failed; reply ledger unavailable")
         except Exception:
             logging.getLogger(__name__).error("Database migration failed")
     stop = asyncio.Event()
@@ -57,7 +63,7 @@ def configured():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": "draft-only-bootstrap", "sending_enabled": False}
+    return {"status": "ok", "mode": "controlled-reply-pilot" if sending_enabled() else "draft-only-bootstrap", "sending_enabled": sending_enabled()}
 
 @app.get("/ready")
 def ready():

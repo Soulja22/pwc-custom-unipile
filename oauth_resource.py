@@ -6,6 +6,7 @@ from functools import lru_cache
 from urllib.parse import urlsplit
 
 SCOPE="pwc.linkedin.read"
+WRITE_SCOPE="pwc.linkedin.write"
 KEYS=("MCP_OAUTH_ISSUER","MCP_OAUTH_JWKS_URL","MCP_OAUTH_RESOURCE","MCP_OAUTH_ALLOWED_SUBJECT")
 
 def config():
@@ -31,9 +32,9 @@ def jwks(url):
 
 def metadata():
     c=config()
-    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE],"bearer_methods_supported":["header"]}
+    return {"resource":c["MCP_OAUTH_RESOURCE"],"authorization_servers":[c["MCP_OAUTH_ISSUER"]],"scopes_supported":[SCOPE,WRITE_SCOPE],"bearer_methods_supported":["header"]}
 
-def verify(token):
+def verify_claims(token):
     c=config()
     if not isinstance(token,str) or len(token)>16384 or not token:
         raise ValueError("Invalid token")
@@ -47,4 +48,7 @@ def verify(token):
     scopes=claims.get("scope","")
     if not isinstance(scopes,str) or SCOPE not in scopes.split():
         raise ValueError("Scope not authorised")
-    return claims["sub"]
+    return claims["sub"], frozenset(scopes.split())
+
+def verify(token):
+    return verify_claims(token)[0]
