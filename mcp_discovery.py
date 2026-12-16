@@ -4,7 +4,7 @@ import hmac
 from fastapi import APIRouter, Request, HTTPException
 
 from starlette.concurrency import run_in_threadpool
-from mcp_events import definition
+from mcp_events import definition, requested_scope, account_events_enabled
 from subscriptions import cipher, cancel_subscription
 from event_worker import verify_and_register
 from conversation_context import get_context
@@ -50,7 +50,10 @@ def dispatch(req, principal="pwc-staging"):
         from mcp_events import validate_request
         params=req.get("params")
         account=os.environ["UNIPILE_ACCOUNT_ID"]
-        chat=os.environ["UNIPILE_TEST_CHAT_ID"]
+        try:
+            chat=requested_scope(params,os.environ["UNIPILE_TEST_CHAT_ID"])
+        except ValueError:
+            return {"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Invalid event scope"}}
         host=os.getenv("MCP_CALLBACK_HOST")
         if not host:
             # Discovery only: never contact or persist an unapproved callback.
@@ -118,7 +121,7 @@ def dispatch(req, principal="pwc-staging"):
             db=bool(database_ready())
         except Exception:
             db=False
-        diagnostics={"callback_host_configured":bool(os.getenv("MCP_CALLBACK_HOST")),"subscription_encryption_ready":False,"active_subscriptions":None,"delivery_enabled":os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"}
+        diagnostics={"callback_host_configured":bool(os.getenv("MCP_CALLBACK_HOST")),"subscription_encryption_ready":False,"active_subscriptions":None,"account_events_enabled":account_events_enabled(),"active_account_subscriptions":None,"delivery_enabled":os.getenv("MCP_DELIVERY_ENABLED","").lower()=="true"}
         try:
             cipher()
             diagnostics["subscription_encryption_ready"]=True
@@ -130,6 +133,8 @@ def dispatch(req, principal="pwc-staging"):
                 with connection() as conn:
                     row=conn.execute("SELECT count(*) FROM pwc_mcp_subscriptions WHERE active AND expires_at>now() AND account_id=%s AND conversation_id=%s", (os.getenv("UNIPILE_ACCOUNT_ID"),os.getenv("UNIPILE_TEST_CHAT_ID"))).fetchone()
                     diagnostics["active_subscriptions"]=int(row[0])
+                    row=conn.execute("SELECT count(*) FROM pwc_mcp_subscriptions WHERE active AND expires_at>now() AND account_id=%s AND conversation_id=%s", (os.getenv("UNIPILE_ACCOUNT_ID"),"*")).fetchone()
+                    diagnostics["active_account_subscriptions"]=int(row[0])
             except Exception:
                 pass
         result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":False,**diagnostics})}]}
