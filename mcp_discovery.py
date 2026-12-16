@@ -15,9 +15,9 @@ def context_enabled():
     return enabled() and os.getenv("MCP_AUTH_MODE","oauth")=="oauth" and os.getenv("MCP_CONTEXT_ENABLED","").lower()=="true" and all(os.getenv(k) for k in ("UNIPILE_ACCOUNT_ID","UNIPILE_TEST_CHAT_ID","UNIPILE_API_KEY"))
 
 def events_enabled():
-    if not enabled() or os.getenv("MCP_EVENTS_ENABLED","").lower()!="true":
+    if not enabled() or os.getenv("MCP_AUTH_MODE","oauth")!="oauth" or os.getenv("MCP_EVENTS_ENABLED","").lower()!="true":
         return False
-    if not all(os.getenv(k) for k in ("MCP_CALLBACK_HOST","UNIPILE_ACCOUNT_ID","UNIPILE_TEST_CHAT_ID")):
+    if not all(os.getenv(k) for k in ("UNIPILE_ACCOUNT_ID","UNIPILE_TEST_CHAT_ID")):
         return False
     try:
         cipher()
@@ -51,7 +51,24 @@ def dispatch(req, principal="pwc-staging"):
         params=req.get("params")
         account=os.environ["UNIPILE_ACCOUNT_ID"]
         chat=os.environ["UNIPILE_TEST_CHAT_ID"]
-        host=os.environ["MCP_CALLBACK_HOST"]
+        host=os.getenv("MCP_CALLBACK_HOST")
+        if not host:
+            # Discovery only: never contact or persist an unapproved callback.
+            if method=="events/subscribe" and isinstance(params,dict):
+                import logging
+                import re
+                from urllib.parse import urlsplit
+                d=params.get("delivery")
+                try:
+                    url=d.get("url") if isinstance(d,dict) else None
+                    p=urlsplit(url) if isinstance(url,str) and len(url)<=2048 else None
+                    candidate=p.hostname if p and p.scheme=="https" and not p.username and not p.password and not p.fragment and p.port in (None,443) else None
+                    if candidate and re.fullmatch(r"[a-z0-9.-]{1,253}",candidate):
+                        validate_request(params,chat,candidate)
+                        logging.getLogger("uvicorn.error").warning("Unapproved event callback hostname: %s",candidate)
+                except (ValueError,TypeError):
+                    pass
+            return {"jsonrpc":"2.0","id":rid,"error":{"code":-32015,"message":"CallbackEndpointError","data":{"reason":"callback_host_not_approved"}}}
         try:
             validate_request(params,chat,host,unsubscribe=method=="events/unsubscribe")
         except (ValueError,TypeError):
