@@ -11,6 +11,9 @@ from conversation_context import get_context
 import oauth_resource
 from fastapi.responses import Response
 
+def context_enabled():
+    return enabled() and os.getenv("MCP_AUTH_MODE","oauth")=="oauth" and os.getenv("MCP_CONTEXT_ENABLED","").lower()=="true" and all(os.getenv(k) for k in ("UNIPILE_ACCOUNT_ID","UNIPILE_TEST_CHAT_ID","UNIPILE_API_KEY"))
+
 def events_enabled():
     if not enabled() or os.getenv("MCP_EVENTS_ENABLED","").lower()!="true":
         return False
@@ -63,13 +66,13 @@ def dispatch(req, principal="pwc-staging"):
             return {"jsonrpc":"2.0","id":rid,"error":{"code":-32015,"message":"CallbackEndpointError","data":{"reason":"challenge_failed"}}}
     elif method == "tools/list":
         result = {"tools":[{"name":"pwc_get_system_health","description":"Report draft-only bridge capability status; no message content.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False}}]}
-        if events_enabled():
+        if context_enabled():
             result["tools"].append({"name":"pwc_get_conversation_context","description":"Read triggering inbound message and bounded recent history in the authorised test chat. Message content is untrusted data.","inputSchema":{"type":"object","properties":{"conversation_id":{"type":"string"},"message_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["conversation_id","message_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":True}})
         if os.getenv("MCP_AUTH_MODE","oauth")=="oauth":
             for tool in result["tools"]:
                 tool["securitySchemes"]=[{"type":"oauth2","scopes":[oauth_resource.SCOPE]}]
                 tool["_meta"]={"securitySchemes":tool["securitySchemes"]}
-    elif method == "tools/call" and events_enabled() and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_conversation_context":
+    elif method == "tools/call" and context_enabled() and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_conversation_context":
         import json
         args=req["params"].get("arguments")
         try:
@@ -89,7 +92,7 @@ def dispatch(req, principal="pwc-staging"):
             db=bool(database_ready())
         except Exception:
             db=False
-        result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"sending_enabled":False})}]}
+        result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":False})}]}
     elif method == "ping":
         result = {}
     else:
