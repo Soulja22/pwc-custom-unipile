@@ -57,7 +57,7 @@ def dispatch(req, principal="pwc-staging"):
             if method=="events/subscribe":
                 result=verify_and_register(params,principal,account,chat,host)
             else:
-                cancel_subscription(params,"pwc-staging",account,chat,host)
+                cancel_subscription(params,principal,account,chat,host)
                 result={}
         except Exception:
             return {"jsonrpc":"2.0","id":rid,"error":{"code":-32015,"message":"CallbackEndpointError","data":{"reason":"challenge_failed"}}}
@@ -79,8 +79,17 @@ def dispatch(req, principal="pwc-staging"):
             result={"content":[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]}
         except Exception:
             result={"isError":True,"content":[{"type":"text","text":"Context unavailable or outside authorised scope."}]}
-    elif method == "tools/call" and req.get("params") == {"name":"pwc_get_system_health","arguments":{}}:
-        result = {"content":[{"type":"text","text":"Draft-only MCP discovery. Event subscriptions and messaging disabled."}]}
+    elif method == "tools/call" and isinstance(req.get("params"),dict) and req["params"].get("name")=="pwc_get_system_health":
+        args=req["params"].get("arguments",{})
+        if args != {}:
+            return {"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Health tool takes no arguments"}}
+        import json
+        from database import database_ready
+        try:
+            db=bool(database_ready())
+        except Exception:
+            db=False
+        result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"sending_enabled":False})}]}
     elif method == "ping":
         result = {}
     else:
@@ -128,4 +137,5 @@ async def rpc(request: Request):
         req = json.loads(data)
     except (ValueError, RecursionError):
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
-    return await run_in_threadpool(dispatch, req, principal)
+    result=await run_in_threadpool(dispatch, req, principal)
+    return result
