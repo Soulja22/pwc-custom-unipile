@@ -1,0 +1,30 @@
+name: Bridge tests
+on:
+  pull_request:
+  push:
+    branches: [staging/railway-bootstrap, feature/account-wide-events, feature/secure-outbound-replies]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PWC_TEST_DATABASE_URL: postgresql://pwc_test:isolated_ci_only@127.0.0.1:5432/pwc_test
+    steps:
+      - name: Start isolated PostgreSQL 16
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+          sudo pg_ctlcluster 16 main start || pg_lsclusters
+          pg_isready -h 127.0.0.1 -p 5432
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE ROLE pwc_test LOGIN PASSWORD 'isolated_ci_only'"
+          sudo -u postgres createdb -O pwc_test pwc_test
+          PGPASSWORD=isolated_ci_only psql -h 127.0.0.1 -U pwc_test -d pwc_test -v ON_ERROR_STOP=1 -c 'SELECT version()'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt httpx
+      - run: python -m compileall -q .
+      - run: python -m unittest discover -s tests -v
