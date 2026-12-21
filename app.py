@@ -12,6 +12,7 @@ import json
 from mcp_discovery import router as mcp_router, enabled as mcp_discovery_enabled, events_enabled
 
 from event_worker import tick
+from processing_audit import migrate_audit, reconcile_one
 from reply_ledger import migrate_replies
 from conversation_policy import migrate_policy
 from reply_eligibility import sending_enabled, OPT_OUT
@@ -24,6 +25,7 @@ async def delivery_loop(stop):
         try:
             if worker_configured():
                 await run_in_threadpool(tick)
+                await run_in_threadpool(reconcile_one)
         except Exception:
             logging.getLogger(__name__).error("Event delivery iteration failed")
         try:
@@ -42,6 +44,7 @@ async def lifespan(app):
             try:
                 await run_in_threadpool(migrate_replies)
                 await run_in_threadpool(migrate_policy)
+                await run_in_threadpool(migrate_audit)
             except Exception:
                 logging.getLogger(__name__).error("Reply migration failed; reply ledger unavailable")
         except Exception:
