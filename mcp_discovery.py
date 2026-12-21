@@ -9,6 +9,7 @@ from subscriptions import cipher, cancel_subscription
 from event_worker import verify_and_register
 from conversation_context import get_context
 import oauth_resource
+from processing_audit import observe, diagnostics as processing_diagnostics
 from reply_eligibility import eligibility, sending_enabled, scope_allowed, account_replies_enabled
 from reply_transport import send_reply
 from reply_ledger import status_for
@@ -219,6 +220,10 @@ def dispatch(req, principal="pwc-staging", scopes=frozenset()):
                         diagnostics["account_subscription_expires_at"]=row[1].isoformat()
             except Exception:
                 pass
+        try:
+            diagnostics.update(processing_diagnostics())
+        except Exception:
+            diagnostics["audit_ready"]=False
         result={"content":[{"type":"text","text":json.dumps({"status":"ok","database_ready":db,"events_enabled":events_enabled(),"context_enabled":bool(context_enabled()),"sending_enabled":sending_enabled(),**diagnostics})}]}
     elif method == "ping":
         result = {}
@@ -269,4 +274,6 @@ async def rpc(request: Request):
     except (ValueError, RecursionError):
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
     result=await run_in_threadpool(dispatch, req, principal, scopes)
+    if oauth_resource.SCOPE in scopes:
+        await run_in_threadpool(observe, req, result)
     return result
