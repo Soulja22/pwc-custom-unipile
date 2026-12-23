@@ -1,0 +1,7 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile.social-pilot"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 100
