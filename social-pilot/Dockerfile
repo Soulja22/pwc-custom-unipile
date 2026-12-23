@@ -1,10 +1,11 @@
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.2 httpx==0.28.1 && useradd --create-home pilot && mkdir /data && chown pilot:pilot /data
-COPY webhooks.py social_pilot.py social_receiver.py ./
+RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.2 httpx==0.28.1 'cryptography>=44.0.3,<47' 'PyJWT[crypto]>=2.10.1,<3' && useradd --create-home pilot && mkdir /data && chown pilot:pilot /data
+COPY webhooks.py social_pilot.py social_receiver.py social_mcp.py social_events.py callback_transport.py ./
 COPY tests/test_social_receiver.py ./test_social_receiver.py
-RUN python -m unittest -v test_social_receiver
+COPY tests/test_social_native.py ./test_social_native.py
+RUN python -m unittest -v test_social_receiver test_social_native
 # The mounted volume hides image-time directory ownership. Initialise only
 # the dedicated mount at runtime, then permanently drop root privileges.
 USER root
