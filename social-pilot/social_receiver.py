@@ -4,6 +4,7 @@ Persist metadata only; pending_context is NOT an AI-generated draft. The
 webhook is disabled until an operator configures an exact scope and secret.
 """
 import json
+import logging
 import os
 import sqlite3
 from contextlib import closing
@@ -14,6 +15,8 @@ from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from social_pilot import PROVIDERS, normalize_social
 from webhooks import MAX_BODY, identifier
+
+log = logging.getLogger("uvicorn.error")
 
 app = FastAPI(title="Social pilot", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -103,8 +106,10 @@ async def receive(request: Request):
         return {"status": "ignored"}
     try:
         state = await run_in_threadpool(record_event, path, event)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        log.warning("social_pilot storage unavailable: %s code=%s", type(exc).__name__, getattr(exc, "sqlite_errorname", None) or getattr(exc, "errno", None))
         raise HTTPException(503, "Storage unavailable") from None
     if state == "conflict":
         raise HTTPException(409, "Event conflict")
+    log.info("social_pilot authenticated scoped event outcome=%s", state)
     return {"status": state}
