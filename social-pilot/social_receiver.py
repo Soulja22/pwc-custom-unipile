@@ -3,11 +3,12 @@
 Persist metadata only; pending_context is NOT an AI-generated draft. The
 webhook is disabled until an operator configures an exact scope and secret.
 """
+import asyncio
 import json
 import logging
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, asynccontextmanager, suppress
 from datetime import timezone
 from pathlib import Path
 
@@ -18,7 +19,38 @@ from webhooks import MAX_BODY, identifier
 
 log = logging.getLogger("uvicorn.error")
 
-app = FastAPI(title="Social pilot", docs_url=None, redoc_url=None, openapi_url=None)
+import social_events
+from social_mcp import make_router, oauth_config
+
+
+async def callback_worker(wake):
+    while True:
+        try:
+            settings = config()
+            if social_events.delivery_enabled(settings):
+                await asyncio.to_thread(social_events.tick, settings)
+        except Exception:
+            log.warning("social_pilot native event worker unavailable")
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=2 if social_events.delivery_enabled(config()) else 60)
+        except asyncio.TimeoutError:
+            pass
+        wake.clear()
+
+
+@asynccontextmanager
+async def lifespan(application):
+    application.state.wake = asyncio.Event()
+    task = asyncio.create_task(callback_worker(application.state.wake))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Social pilot", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 def config():
@@ -45,7 +77,7 @@ def config():
     return secret, path, allowed
 
 
-def record_event(path, event):
+def record_event(path, event, settings=None):
     key = (event.provider, event.account, event.conversation)
     stamp = event.occurred_at.astimezone(timezone.utc).isoformat(timespec="microseconds")
     with closing(sqlite3.connect(path, timeout=10)) as conn:
@@ -78,13 +110,21 @@ def record_event(path, event):
             if event.direction == "outbound":
                 conn.execute("""UPDATE events SET state='suppressed' WHERE provider=? AND account=?
                     AND chat=? AND stamp<=? AND state='pending_context'""", key + (stamp,))
+            if state == "pending_context":
+                social_events.enqueue(conn, event, stamp, settings)
             return state
 
 
 @app.get("/health")
 def health():
+    try:
+        oauth_config()
+        mcp_configured = True
+    except ValueError:
+        mcp_configured = False
     return {"status": "ok", "mode": "metadata_only", "sending_enabled": False,
-            "webhook_configured": config() is not None}
+            "webhook_configured": config() is not None, "mcp_configured": mcp_configured,
+            "native_delivery_enabled": mcp_configured and social_events.delivery_enabled(config())}
 
 
 @app.post("/webhooks/social")
@@ -105,11 +145,16 @@ async def receive(request: Request):
     if event is None:
         return {"status": "ignored"}
     try:
-        state = await run_in_threadpool(record_event, path, event)
+        state = await run_in_threadpool(record_event, path, event, settings)
     except (sqlite3.Error, OSError) as exc:
         log.warning("social_pilot storage unavailable: %s code=%s", type(exc).__name__, getattr(exc, "sqlite_errorname", None) or getattr(exc, "errno", None))
         raise HTTPException(503, "Storage unavailable") from None
     if state == "conflict":
         raise HTTPException(409, "Event conflict")
+    if hasattr(request.app.state, "wake"):
+        request.app.state.wake.set()
     log.info("social_pilot authenticated scoped event outcome=%s", state)
     return {"status": state}
+
+
+app.include_router(make_router(config))
