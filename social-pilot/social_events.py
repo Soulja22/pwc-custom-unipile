@@ -154,6 +154,9 @@ def change_subscription(params, principal, settings, cancel=False):
             if conn.execute("""SELECT 1 FROM social_subscriptions WHERE provider=? AND account=? AND chat=?
                 AND active=1 AND expires>? AND sid<>?""", key+(now,sid)).fetchone():
                 raise ValueError("Overlapping subscription")
+            old = conn.execute("SELECT active,expires FROM social_subscriptions WHERE sid=?", (sid,)).fetchone()
+            if old and (not old[0] or old[1] <= now):
+                conn.execute("UPDATE social_jobs SET state='cancelled' WHERE sid=? AND state='pending'", (sid,))
             conn.execute("""INSERT INTO social_subscriptions VALUES (?,?,?,?,?,?,?,?,1)
                 ON CONFLICT(sid) DO UPDATE SET encrypted=excluded.encrypted,expires=excluded.expires,
                 created=CASE WHEN active=1 AND expires>? THEN created ELSE excluded.created END,active=1""",
@@ -189,6 +192,8 @@ def tick(settings):
     now = time.time()
     with closing(sqlite3.connect(settings[1],timeout=10)) as conn:
         schema(conn)
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+            return
         # Never replay a callback whose previous delivery was uncertain after a crash.
         with conn:
             conn.execute("UPDATE social_jobs SET state='uncertain' WHERE state='claimed' AND due<?",(now,))
@@ -196,7 +201,6 @@ def tick(settings):
                 AND (NOT EXISTS (SELECT 1 FROM social_subscriptions s WHERE s.sid=social_jobs.sid AND s.active=1 AND s.expires>?)
                 OR NOT EXISTS (SELECT 1 FROM events e WHERE e.provider=social_jobs.provider AND e.account=social_jobs.account
                     AND e.chat=social_jobs.chat AND e.message_id=social_jobs.message_id AND e.state='pending_context'))""",(now,))
-            conn.execute("BEGIN IMMEDIATE") if not conn.in_transaction else None
             row=conn.execute("""SELECT j.provider,j.account,j.chat,j.message_id,j.event_id,j.sid,j.stamp,j.attempts,s.url,s.encrypted
                 FROM social_jobs j JOIN social_subscriptions s ON s.sid=j.sid
                 WHERE j.state='pending' AND j.due<=? AND s.active=1 AND s.expires>? ORDER BY j.due LIMIT 1""",(now,now)).fetchone()
@@ -260,5 +264,5 @@ def verify_event(settings,args):
     if not row:
         raise ValueError("Unknown event")
     return {"verified":True,"provider":key[0],"account_id":key[1],"conversation_id":key[2],"message_id":mid,
-            "event_id":row[0],"timestamp":row[1],"state":row[2],"draft_eligible":row[2]=="pending_context",
+            "event_id":row[0],"timestamp":row[1],"state":row[2],"draft_eligible":row[2]=="pending_context" and 0 <= time.time()-datetime.fromisoformat(row[1]).timestamp() <= 900,
             "send_authorized":False}
