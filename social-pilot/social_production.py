@@ -1,8 +1,9 @@
 """Conservative new-business Instagram production gate and encrypted delayed sends.
 
-No existing/personal conversations, historical replies, unknown accounts, or
-unverified sends. A complete new thread and explicit inbound business intent
-are necessary. A human reply holds the conversation. Only metadata and
+No existing/personal conversations except explicitly enrolled prior test threads.
+No historical replay, unknown accounts or unverified sends. A complete new thread
+or verified enrolled business window and explicit business intent are necessary.
+A human reply holds the conversation. Only metadata and
 temporarily encrypted outgoing text are persisted.
 """
 import json
@@ -45,10 +46,31 @@ def marker(allowed):
         return None
     return ("instagram",account,MARKER)
 
+def enrollment(key):
+    """One explicitly operator-enrolled pilot, not a general historical override."""
+    try:
+        records=json.loads(os.getenv("SOCIAL_MCP_ENROLLED_PILOTS_JSON","[]"))
+        if not isinstance(records,list):
+            return None
+        matches=[r for r in records if isinstance(r,list) and len(r)==8 and tuple(r[:3])==key]
+        if len(matches)!=1:
+            return None
+        r=matches[0]
+        if not all(isinstance(x,str) and x and "*" not in x for x in r) or r[0]!="instagram":
+            return None
+        a=datetime.fromisoformat(r[6].replace("Z","+00:00"))
+        b=datetime.fromisoformat(r[7].replace("Z","+00:00"))
+        if a.tzinfo is None or b.tzinfo is None or not a.timestamp()<start()<=b.timestamp():
+            return None
+        return {"canonical":r[3],"participant":r[4],"anchor":r[5],
+                "anchor_at":a.timestamp(),"enrolled_at":b.timestamp()}
+    except (TypeError,ValueError,OverflowError,KeyError):
+        return None
+
 def production_key(allowed,key):
     m=marker(allowed)
-    return bool(m and m in allowed and key not in allowed and key[:2]==m[:2]
-                and key[2]!=MARKER and "*" not in key[2])
+    return bool(m and m in allowed and key[:2]==m[:2] and key[2]!=MARKER
+                and "*" not in key[2] and (key not in allowed or enrollment(key)))
 
 def candidate(text):
     return isinstance(text,str) and 0<len(text)<=6000 and bool(BUSINESS.search(text) and INTENT.search(text)) and not PERSONAL.search(text)
@@ -77,6 +99,10 @@ def permitted_chat(raw,key,canonical,allow_pending=False):
         return False
     user=raw.get("user")
     if not isinstance(user,dict) or not isinstance(raw.get("user_id"),str) or user.get("id")!=raw["user_id"]:
+        return False
+    enrolled=enrollment(key)
+    if enrolled and (canonical!=enrolled["canonical"] or raw["user_id"]!=enrolled["participant"]
+                     or chat_state(raw)!="accepted"):
         return False
     identities=(key[2],canonical,raw["user_id"],user.get("public_identifier"))
     return (raw.get("is_archived") is False and raw.get("muted_until") is False
@@ -143,7 +169,9 @@ def accepted_record(conn,event,settings):
     if not production_key(settings[2],key):
         return key in settings[2] and key[2]!=MARKER
     when=event.occurred_at.timestamp()
-    if not start()<=when<=time.time()+60 or when<time.time()-900:
+    enrolled=enrollment(key)
+    earliest=enrolled["enrolled_at"] if enrolled else start()
+    if not earliest<=when<=time.time()+60 or when<time.time()-900:
         return False
     known=conn.execute("""SELECT 1 FROM events WHERE provider=? AND account=? AND chat=? AND
         direction='inbound' LIMIT 1""",key).fetchone()
@@ -183,12 +211,19 @@ def history_reason(settings,key,raw_chat,canonical,raw_history,projected,trigger
     try:
         stamp=lambda x: datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
         t=stamp(trigger["timestamp"])
-        if not start()<=t<=time.time() or time.time()-t>MAX_REPLY_AGE:
+        enrolled=enrollment(key)
+        earliest=enrolled["enrolled_at"] if enrolled else start()
+        if not earliest<=t<=time.time() or time.time()-t>MAX_REPLY_AGE:
             return "stale_message"
         if abs(stamp(raw_chat["last_message_timestamp"])-t)>1:
             return "latest_message_not_verified"
-        if any(stamp(m["timestamp"])<start() for m in projected):
+        floor=enrolled["anchor_at"] if enrolled else start()
+        if any(stamp(m["timestamp"])<floor for m in projected):
             return "historical_conversation"
+        if enrolled and (not projected or projected[0]["message_id"]!=enrolled["anchor"]
+            or projected[0]["direction"]!="inbound"
+            or abs(stamp(projected[0]["timestamp"])-floor)>0.001):
+            return "enrolled_business_anchor_missing"
         if any(m["text_truncated"] or not m["text"].strip() or PERSONAL.search(m["text"])
                or m["text"].startswith("Unsupported message type:") for m in projected):
             return "personal_or_unsupported_content"

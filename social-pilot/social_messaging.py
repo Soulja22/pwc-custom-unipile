@@ -225,6 +225,30 @@ def reconcile_history(path,provider,canonical,limit,history,messages,trigger,raw
         return alt,projected
     return history,messages
 
+def enrolled_history_window(history,key,canonical,limit):
+    """Return only the explicitly enrolled business conversation window.
+    A cursor for earlier history is irrelevant only if the exact verified
+    inbound anchor occurs in the returned page. Never expose older messages.
+    """
+    enrolled=social_production.enrollment(key)
+    data=history.get("data") if isinstance(history,dict) else None
+    if not enrolled or not isinstance(data,list) or not 0<len(data)<=limit:
+        raise ReadbackMismatch("enrolled_business_anchor_missing")
+    matches=[i for i,m in enumerate(data) if isinstance(m,dict) and m.get("id")==enrolled["anchor"]]
+    if len(matches)!=1:
+        raise ReadbackMismatch("enrolled_business_anchor_missing")
+    prefix=data[:matches[0]+1]
+    projected=project_history({"data":prefix},key[0],canonical,limit)
+    if len(projected)!=len(prefix) or len({m["message_id"] for m in projected})!=len(prefix):
+        raise ReadbackMismatch("history_incomplete")
+    try:
+        times=[datetime.fromisoformat(m["timestamp"].replace("Z","+00:00")).timestamp() for m in prefix]
+    except (KeyError,TypeError,ValueError):
+        raise ReadbackMismatch("history_schema_invalid") from None
+    if any(a<b for a,b in zip(times,times[1:])) or abs(times[-1]-enrolled["anchor_at"])>0.001:
+        raise ReadbackMismatch("enrolled_business_anchor_missing")
+    return {"data":prefix,"next_cursor":None},projected
+
 def schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS social_reply_ledger (
         provider TEXT NOT NULL, account TEXT NOT NULL, chat TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -271,8 +295,41 @@ def get_context(settings,args,_allow_pending=False):
         or abs((datetime.fromisoformat(trigger["timestamp"])-datetime.fromisoformat(event["timestamp"])).total_seconds())>1):
         raise ValueError("Trigger mismatch")
     history = request(path+"?limit="+str(limit))
-    messages=project_history(history,key[0],canonical,limit)
-    if production:
+    enrolled=social_production.enrollment(key) if production else None
+    if enrolled:
+        try:
+            history,messages=enrolled_history_window(history,key,canonical,limit)
+        except ReadbackMismatch as exc:
+            return denied(str(exc))
+        # A stale page can be retried through alternate bounded read sizes,
+        # but each alternative must independently include the same anchor.
+        reason=social_production.readback_reason(raw_chat,messages,trigger)
+        if reason=="trigger_missing_from_history":
+            for size in (10,5):
+                if size>=limit:
+                    continue
+                try:
+                    alternative=request(path+"?limit="+str(size))
+                    alternate_history,alternate_messages=enrolled_history_window(alternative,key,canonical,size)
+                    check=social_production.readback_reason(raw_chat,alternate_messages,trigger)
+                    if check in ("human_takeover","superseded_message"):
+                        return denied(check)
+                    if check:
+                        continue
+                    index={m["message_id"]:m for m in alternate_messages}
+                    if any(index.get(m["message_id"])!=m for m in messages):
+                        return denied("message_history_inconsistent")
+                    current=project_history(request(path+"?limit=1"),key[0],canonical,1)
+                    check=social_production.readback_reason(raw_chat,current,trigger)
+                    if check:
+                        return denied(check)
+                    history,messages=alternate_history,alternate_messages
+                    break
+                except ReadbackMismatch:
+                    continue
+    else:
+        messages=project_history(history,key[0],canonical,limit)
+    if production and not enrolled:
         try:
             history,messages=reconcile_history(path,key[0],canonical,limit,history,messages,trigger,raw_chat)
         except ReadbackMismatch as exc:
@@ -300,6 +357,7 @@ def get_context(settings,args,_allow_pending=False):
     return {**event,"trigger":trigger,"recent_messages":messages,
             **({"recipient_first_name":social_production.recipient_first_name(raw_chat,messages)} if production else {}),
             "history_complete":social_production.history_complete(history,messages),
+            **({"history_scope":"explicitly_enrolled_business_window"} if enrolled else {}),
             "production_eligible":production,"canonical_chat_id":canonical,
             "request_pending":production and social_production.chat_state(raw_chat)=="pending",
             **({"_participant_id":raw_chat.get("user_id")} if production and _allow_pending else {}),

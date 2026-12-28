@@ -324,5 +324,35 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(p.signed_reply(p.greeting_reply("Thank you.","Tunde")),
                          "Hi Tunde,\n\nThank you.\n\nDr Daniel Moses\nProperty Wealth Corporation")
 
+
+    def test_enrolled_pilot_is_exact_and_requires_fresh_event(self):
+        prior=self.start-20
+        enrolled=self.stamp-5
+        config=[list(PILOT)+["canonical","user","anchor",iso(prior),iso(enrolled)]]
+        anchor={**self.msg,"message_id":"anchor","timestamp":iso(prior)}
+        old={**self.msg,"message_id":"old","timestamp":iso(prior-5)}
+        current=self.msg
+        history={"data":[current,anchor],"next_cursor":None}
+        with patch.dict(os.environ,{"SOCIAL_MCP_ENROLLED_PILOTS_JSON":json.dumps(config)}):
+            self.assertTrue(p.production_key(self.settings[2],PILOT))
+            self.assertFalse(p.production_key(self.settings[2],MARK))
+            self.assertFalse(p.permitted_chat({**self.raw,"user_id":"wrong","user":{"id":"wrong","type":"individual"}},PILOT,"canonical"))
+            self.assertFalse(p.permitted_chat(self.raw,PILOT,"other"))
+            self.assertFalse(p.permitted_chat({**self.raw,"folders":["PENDING"],"restrictions":["send_message"]},PILOT,"canonical",True))
+            self.assertTrue(p.history_allowed(self.settings,PILOT,self.raw,"canonical",history,[anchor,current],current))
+            self.assertFalse(p.history_allowed(self.settings,PILOT,self.raw,"canonical",history,[old,anchor,current],current))
+            self.assertFalse(p.history_allowed(self.settings,PILOT,self.raw,"canonical",{"data":[current]},[current],current))
+            self.assertFalse(p.history_allowed(self.settings,PILOT,self.raw,"canonical",history,[anchor,current],anchor))
+            self.assertFalse(p.history_allowed(self.settings,KEY,self.raw,"canonical",history,[anchor,current],current))
+            def raw(m):
+                return {"id":m["message_id"],"provider":"instagram","chat_id":"canonical",
+                        "timestamp":m["timestamp"],"text":m["text"],"is_sender":m["direction"]=="outbound"}
+            window,projected=s.enrolled_history_window({"data":[raw(current),raw(anchor),raw(old)],"next_cursor":"older"},PILOT,"canonical",20)
+            self.assertEqual(projected,[anchor,current])
+            self.assertIsNone(window["next_cursor"])
+            with self.assertRaises(s.ReadbackMismatch):
+                s.enrolled_history_window({"data":[raw(current)],"next_cursor":"older"},PILOT,"canonical",20)
+        self.assertFalse(p.production_key(self.settings[2],PILOT))
+
 if __name__=="__main__":
     unittest.main()
