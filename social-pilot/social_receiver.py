@@ -20,6 +20,7 @@ from webhooks import MAX_BODY, identifier
 log = logging.getLogger("uvicorn.error")
 
 import social_events
+import social_production
 from social_mcp import make_router, oauth_config
 
 
@@ -27,6 +28,8 @@ async def callback_worker(wake):
     while True:
         try:
             settings = config()
+            if settings and social_production.marker(settings[2]) in settings[2]:
+                await asyncio.to_thread(social_production.tick, settings)
             if social_events.delivery_enabled(settings):
                 await asyncio.to_thread(social_events.tick, settings)
         except Exception:
@@ -67,9 +70,12 @@ def config():
             if not isinstance(item, list) or len(item) != 3:
                 return None
             provider, account, chat = map(identifier, item)
-            if provider not in PROVIDERS or not account.startswith("acc_") or "*" in (account, chat):
+            if provider not in PROVIDERS or not account.startswith("acc_") or "*" in (account, chat) or chat==social_production.MARKER:
                 return None
             allowed.add((provider, account, chat))
+        marker=social_production.marker(allowed)
+        if marker:
+            allowed.add(marker)
         if not secret or not path.is_absolute() or not path.parent.is_dir():
             return None
     except (TypeError, ValueError, OSError):
@@ -88,6 +94,8 @@ def record_event(path, event, settings=None):
             UNIQUE(provider, account, chat, message_id))""")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if settings and not social_production.accepted_record(conn,event,settings):
+                return "ignored"
             old = conn.execute("""SELECT chat,message_id,stamp,direction FROM events
                 WHERE provider=? AND account=? AND event_id=?""",
                 (event.provider, event.account, event.event_id)).fetchone()

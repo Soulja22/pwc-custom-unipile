@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from webhooks import MAX_BODY, identifier, timestamp, unique_keys, verify
+import social_production
 
 PROVIDERS = frozenset({"instagram", "facebook"})
 
@@ -20,6 +21,7 @@ class SocialEvent:
     message_id: str
     occurred_at: datetime
     direction: str
+    business_candidate: bool = False
 
 
 def normalize_social(raw, header, secret, allowed_chats, now=None):
@@ -46,7 +48,8 @@ def normalize_social(raw, header, secret, allowed_chats, now=None):
     if not isinstance(payload, dict):
         raise ValueError("Invalid payload")
     chat = identifier(payload.get("chat_id"))
-    if (provider, account, chat) not in allowed_chats or "*" in (account, chat):
+    key=(provider,account,chat)
+    if "*" in account or "*" in chat or chat==social_production.MARKER or (key not in allowed_chats and not social_production.production_key(allowed_chats,key)):
         return None
     sender = payload.get("is_sender")
     if type(sender) is not bool:
@@ -55,4 +58,4 @@ def normalize_social(raw, header, secret, allowed_chats, now=None):
         return None
     return SocialEvent(provider, account, chat, identifier(event.get("id")),
                        identifier(payload.get("id")), timestamp(payload.get("timestamp")),
-                       "outbound" if sender else "inbound")
+                       "outbound" if sender else "inbound", social_production.candidate(payload.get("text")))

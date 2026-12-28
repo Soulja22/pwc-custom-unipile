@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 from callback_transport import post
 from webhooks import identifier
+import social_production
 
 EVENT = "social.messaging.inbound.received"
 log = logging.getLogger("uvicorn.error")
@@ -52,20 +53,27 @@ def definition():
     props = {"provider": {"type": "string", "enum": ["instagram", "facebook"]},
              "conversation_id": {"type": "string"}}
     fields = {**props, "account_id": {"type": "string"}, "message_id": {"type": "string"}}
-    return {"name": EVENT, "description": "New authenticated inbound message metadata in one approved social pilot conversation. No wildcard, historical replay or sending.",
+    return {"name": EVENT, "description": "New authenticated inbound message metadata. Use an approved pilot conversation ID or new-business-enquiries for the configured Instagram account. Business scope includes only verified new business inquiries; no historical replay.",
             "delivery": ["webhook"],
             "inputSchema": {"type": "object", "properties": props, "required": list(props), "additionalProperties": False},
             "payloadSchema": {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}}
 
 
-def scope(settings, args):
+def scope(settings, args, subscription=False):
     if not settings or not isinstance(args, dict) or set(args) != {"provider", "conversation_id"}:
         raise ValueError("Invalid scope")
     provider, chat = identifier(args["provider"]), identifier(args["conversation_id"])
     matches = [key for key in settings[2] if key[0] == provider and key[2] == chat]
-    if len(matches) != 1 or chat == "*":
-        raise ValueError("Outside pilot scope")
-    return matches[0]
+    if chat=="*" or "*" in chat:
+        raise ValueError("Wildcard rejected")
+    if len(matches)==1 and (chat!=social_production.MARKER or subscription):
+        return matches[0]
+    marker=social_production.marker(settings[2])
+    if not subscription and marker and provider==marker[0]:
+        key=(provider,marker[1],chat)
+        if social_production.production_key(settings[2],key):
+            return key
+    raise ValueError("Outside authorised scope")
 
 
 def schema(conn):
@@ -108,7 +116,7 @@ def signed_body(sid, eid, payload, secret):
 def change_subscription(params, principal, settings, cancel=False):
     if not configured(settings) or not isinstance(params, dict) or params.get("name") != EVENT:
         raise ValueError("Invalid event")
-    key = scope(settings, params.get("arguments"))
+    key = scope(settings, params.get("arguments"), subscription=True)
     d = params.get("delivery")
     if not isinstance(d, dict) or d.get("mode") != "webhook":
         raise ValueError("Invalid delivery")
@@ -172,15 +180,17 @@ def enqueue(conn, event, stamp, settings):
     if not delivery_enabled(settings) or event.direction != "inbound":
         return
     key = (event.provider,event.account,event.conversation)
-    if key not in settings[2]:
+    production=social_production.production_key(settings[2],key)
+    if key not in settings[2] and not production:
         return
+    subscription_key=(key[0],key[1],social_production.MARKER) if production else key
     now = time.time()
     occurred = event.occurred_at.timestamp()
     if not now-900 <= occurred <= now+60:
         return
     schema(conn)
     sub = conn.execute("""SELECT sid FROM social_subscriptions WHERE provider=? AND account=? AND chat=?
-        AND active=1 AND expires>? AND created<=? ORDER BY created DESC LIMIT 1""",key+(now,occurred)).fetchone()
+        AND active=1 AND expires>? AND created<=? ORDER BY created DESC LIMIT 1""",subscription_key+(now,occurred)).fetchone()
     if sub:
         conn.execute("""INSERT OR IGNORE INTO social_jobs VALUES (?,?,?,?,?,?,?,'pending',0,?)""",
                      key+(event.message_id,event.event_id,sub[0],stamp,now))
@@ -207,7 +217,7 @@ def tick(settings):
             if not row:
                 return
             key=row[:3]
-            if key not in settings[2] or datetime.fromisoformat(row[6]).timestamp()<now-900:
+            if (key not in settings[2] and not social_production.production_key(settings[2],key)) or datetime.fromisoformat(row[6]).timestamp()<now-900:
                 conn.execute("UPDATE social_jobs SET state='cancelled' WHERE provider=? AND account=? AND chat=? AND message_id=?",row[:4])
                 return
             conn.execute("""UPDATE social_jobs SET state='claimed',attempts=attempts+1,due=?
@@ -219,6 +229,13 @@ def tick(settings):
             fresh=conn.execute("""SELECT 1 FROM events e JOIN social_subscriptions s ON s.sid=?
                 WHERE e.provider=? AND e.account=? AND e.chat=? AND e.message_id=?
                 AND e.state='pending_context' AND s.active=1 AND s.expires>?""",(sid,)+row[:4]+(time.time(),)).fetchone()
+            if fresh and social_production.production_key(settings[2],row[:3]):
+                try:
+                    import social_messaging
+                    ctx=social_messaging.get_context(settings,{"provider":provider,"conversation_id":chat,"message_id":mid,"limit":20})
+                    fresh=ctx["draft_eligible"]
+                except Exception:
+                    fresh=False
             if fresh:
                 payload={"eventId":eid,"name":EVENT,"timestamp":stamp,
                          "data":{"provider":provider,"account_id":account,"conversation_id":chat,"message_id":mid},"cursor":None}

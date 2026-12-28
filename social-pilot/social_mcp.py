@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 import social_events
 import social_messaging
+import social_production
 
 SCOPE = "pwc.social.read"
 WRITE_SCOPE = "pwc.social.write"
@@ -104,7 +105,7 @@ def tools():
         ])
         write_scheme = [{"type":"oauth2","scopes":[SCOPE,WRITE_SCOPE]}]
         definitions.append({"name":"pwc_social_send_reply",
-            "description":"Send one explicitly authorised reply to a fresh verified inbound message in the exact pilot conversation. Requires write scope, an enabled sending gate and fresh eligibility checks. Never retry an uncertain result. Sending remains blocked until operator activation.",
+            "description":"Send one authorised reply to a fresh verified inbound message. Production requires new-business eligibility, write scope and an enabled production gate; production replies are queued until at least 60 seconds after the inbound message and rechecked before delivery. A queued result is not confirmation of delivery. Never retry uncertain results.",
             "inputSchema":schema({"text":{"type":"string","minLength":1,"maxLength":1800}},list(props)+["text"]),
             "securitySchemes":write_scheme,"_meta":{"securitySchemes":write_scheme},
             "annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":True}})
@@ -147,7 +148,7 @@ def dispatch(req, principal, settings, scopes=frozenset({SCOPE})):
                     "messaging_tools_enabled": social_messaging.tools_enabled(),
                     "sending_enabled": social_messaging.sending_enabled(), "events_configured": social_events.configured(settings),
                     "delivery_enabled": social_events.delivery_enabled(settings),
-                    **social_events.health(settings)}))
+                    **social_events.health(settings), **social_production.health(settings)}))
             if name == "pwc_social_verify_event" and isinstance(args, dict) and set(args) == {"provider", "conversation_id", "message_id"}:
                 return result(rid, tool_result(social_events.verify_event(settings, args)))
             required = {"provider","conversation_id","message_id"}
