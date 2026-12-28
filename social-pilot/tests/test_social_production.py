@@ -254,6 +254,7 @@ class ProductionTests(unittest.TestCase):
         raw_msg={"id":"mid","timestamp":self.msg["timestamp"],"provider":"instagram","chat_id":"canonical",
                  "text":self.msg["text"],"is_sender":False}
         raw_chat={**self.raw,"id":"canonical","provider":"instagram","type":"1to1",
+                  "user":{**self.raw["user"],"display_name":"Tunde Adeyemi","public_identifier":"tunde_ade"},
                   "is_1to1":True,"is_group":False,"is_readonly":False}
         submitted=[]
         def transport(path,text=None,**kw):
@@ -275,6 +276,7 @@ class ProductionTests(unittest.TestCase):
         with patch("social_messaging.request",side_effect=transport):
             ctx=call("pwc_social_get_conversation_context",{**args,"limit":20},{m.SCOPE})
             self.assertTrue(ctx["reply_submission_eligible"])
+            self.assertEqual(ctx["recipient_first_name"],"Tunde")
             self.assertEqual(call("pwc_social_get_reply_status",args,{m.SCOPE})["status"],"not_attempted")
             queued=call("pwc_social_send_reply",{**args,"text":"Thanks for your enquiry."},{m.SCOPE,m.WRITE_SCOPE})
             self.assertEqual(queued["status"],"queued")
@@ -287,6 +289,7 @@ class ProductionTests(unittest.TestCase):
                 self.assertEqual(call("pwc_social_get_reply_status",args,{m.SCOPE})["status"],"verified")
             self.assertEqual(len(submitted),1)
             self.assertIn(p.PWC_SIGNATURE,submitted[0])
+            self.assertTrue(submitted[0].startswith("Hi Tunde,\n\n"))
 
     def test_instagram_production_signature(self):
         self.assertEqual(p.signed_reply("Thank you."),"Thank you.\n\nDr Daniel Moses\nProperty Wealth Corporation")
@@ -297,6 +300,29 @@ class ProductionTests(unittest.TestCase):
         # explicit question about automation or who is responding.
         self.assertEqual(p.signed_reply("This account uses automated assistance."),
                          "This account uses automated assistance.\n\n"+p.PWC_SIGNATURE)
+
+
+    def test_recipient_name_from_profile_and_conversation(self):
+        user={"id":"user","type":"individual","display_name":"Tunde Adeyemi","public_identifier":"tunde_ade"}
+        raw={**self.raw,"name":"Tunde Adeyemi","user":user}
+        self.assertEqual(p.recipient_first_name(raw,[self.msg]),"Tunde")
+        self.assertEqual(p.recipient_first_name({**raw,"user":{**user,"display_name":"Dr Sunday Afolabi"}} ,[]),"Sunday")
+        self.assertEqual(p.recipient_first_name({**raw,"user":{**user,"display_name":"builvanta","public_identifier":"builvanta"}},[]),None)
+        self.assertEqual(p.recipient_first_name({**raw,"user":{**user,"display_name":"Property Wealth Corporation"}},[]),None)
+        self.assertEqual(p.recipient_first_name({**raw,"user":{**user,"display_name":"Tunde_2026"}},[]),None)
+        self.assertEqual(p.recipient_first_name({**raw,"user":{**user,"display_name":"builvanta","first_name":"Tunde"}},[]),"Tunde")
+        self.assertEqual(p.recipient_first_name(raw,[{**self.msg,"text":"My name is Chidi. I would like to invest."}]),"Chidi")
+        self.assertIsNone(p.recipient_first_name(raw,[{**self.msg,"text":"My name is Chidi."},{**self.msg,"text":"My name is Tunde."}]))
+        self.assertIsNone(p.recipient_first_name({**raw,"user_id":"different"},[]))
+
+    def test_greeting_and_signature_format(self):
+        expected="Hi Tunde,\n\nThank you for your enquiry."
+        self.assertEqual(p.greeting_reply("Thank you for your enquiry.","Tunde"),expected)
+        self.assertEqual(p.greeting_reply("Hello Tunde,\n\nThank you for your enquiry.","Tunde"),expected)
+        self.assertEqual(p.greeting_reply(expected,"Tunde"),expected)
+        self.assertEqual(p.greeting_reply("Hi Builvanta,\n\nThank you."),"Hello,\n\nThank you.")
+        self.assertEqual(p.signed_reply(p.greeting_reply("Thank you.","Tunde")),
+                         "Hi Tunde,\n\nThank you.\n\nDr Daniel Moses\nProperty Wealth Corporation")
 
 if __name__=="__main__":
     unittest.main()

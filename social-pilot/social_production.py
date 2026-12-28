@@ -320,6 +320,68 @@ def prepare_event(settings,key,mid,stamp,attempts=0):
 def enabled():
     return os.getenv("SOCIAL_MCP_PRODUCTION_SENDING_ENABLED")=="true"
 
+NAME_PART=re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*\Z",re.UNICODE)
+NON_PERSONAL_NAMES=frozenset({"hi","hello","hey","there","friend","sir","madam","team","admin","support",
+    "property","wealth","corporation","real","estate","business","investment","investments","investor","group",
+    "limited","ltd","llc","inc","corp","company","club","official","agency","consulting","solutions","services",
+    "enterprise","enterprises","holdings","foundation","studio","media","global","uk","nigeria","account",
+    "unknown","private","anonymous","user","instagram","doctor","dr","mr","mrs","ms","miss","prof","professor"})
+SELF_NAME=re.compile(r"(?:^|[.!?\n]\s*|,\s*)(?:my (?:first )?name is|please call me)\s+([^\W\d_]+(?:[-'’][^\W\d_]+)*)(?=[\s,.!?;:]|$)",re.I)
+GREETING_LINE=re.compile(r"^(?:hi|hello|hey|good morning|good afternoon|good evening)(?:[ \t]+[^\r\n,!?]{1,80})?[,!]?\s*$",re.I)
+
+def usable_name(value):
+    if not isinstance(value,str):
+        return None
+    value=value.strip()
+    if not 2<=len(value)<=32 or not NAME_PART.fullmatch(value) or value.casefold() in NON_PERSONAL_NAMES:
+        return None
+    return value.title() if value.isupper() or value.islower() else value
+
+def recipient_first_name(raw_chat,messages):
+    """Best available name supplied by the participant or their profile.
+    Never turn a username or a company label into a purported first name.
+    This is a greeting preference, not verification of legal identity.
+    """
+    user=raw_chat.get("user")
+    if not isinstance(user,dict) or user.get("type")!="individual" or user.get("id")!=raw_chat.get("user_id"):
+        return None
+    explicit=[]
+    for msg in messages:
+        if msg.get("direction")=="inbound" and isinstance(msg.get("text"),str):
+            for match in SELF_NAME.finditer(msg["text"]):
+                name=usable_name(match.group(1))
+                if name:
+                    explicit.append(name)
+    if explicit:
+        return explicit[-1] if len({x.casefold() for x in explicit})==1 else None
+    first=usable_name(user.get("first_name"))
+    if first:
+        return first
+    display=user.get("display_name")
+    if not isinstance(display,str) or len(display)>100:
+        return None
+    handle=user.get("public_identifier")
+    if isinstance(handle,str) and display.strip().casefold()==handle.strip().lstrip("@").casefold():
+        return None
+    parts=display.split()
+    while parts and parts[0].rstrip(".").casefold() in {"dr","mr","mrs","ms","miss","prof","professor"}:
+        parts.pop(0)
+    # A single display word may be a brand; require an explicit first name
+    # or self-introduction in that case. For full names reject brand terms.
+    if not 2<=len(parts)<=5 or any(not usable_name(part) for part in parts):
+        return None
+    return usable_name(parts[0])
+
+def greeting_reply(text,first_name=None):
+    """Apply a consistent standalone greeting without altering the body."""
+    body=text.strip()
+    first=usable_name(first_name)
+    greeting="Hi "+first+"," if first else "Hello,"
+    lines=body.splitlines()
+    if lines and GREETING_LINE.fullmatch(lines[0].strip()):
+        body="\n".join(lines[1:]).strip()
+    return greeting+"\n\n"+body if body else greeting
+
 def signed_reply(text):
     text=text.strip()
     # Normalise an old generated footer during the coordinated rollout.
@@ -337,7 +399,7 @@ def queue_reply(settings,key,mid,text,context):
     deadline=stamp+MAX_REPLY_AGE
     if not enabled() or time.time()>deadline:
         return {"status":"blocked","reason":"production_disabled_or_stale"}
-    text=signed_reply(text)
+    text=signed_reply(greeting_reply(text,context.get("recipient_first_name")))
     if len(text)>1800:
         return {"status":"blocked","reason":"reply_too_long_with_signature"}
     encrypted=cipher().encrypt(text.encode("utf-8"))

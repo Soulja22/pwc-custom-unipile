@@ -298,6 +298,7 @@ def get_context(settings,args,_allow_pending=False):
         # Never expose private history of excluded production conversations.
         return denied(reason or ("opt_out" if blocked else "human_takeover" if newer_outbound else "superseded_message"))
     return {**event,"trigger":trigger,"recent_messages":messages,
+            **({"recipient_first_name":social_production.recipient_first_name(raw_chat,messages)} if production else {}),
             "history_complete":social_production.history_complete(history,messages),
             "production_eligible":production,"canonical_chat_id":canonical,
             "request_pending":production and social_production.chat_state(raw_chat)=="pending",
