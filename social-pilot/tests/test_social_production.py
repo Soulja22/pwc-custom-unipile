@@ -221,5 +221,72 @@ class ProductionTests(unittest.TestCase):
             s.reconcile_history(path,"instagram","canonical",20,{"data":[raw(old)],"next_cursor":"more"},[old],self.msg,self.raw)
             read.assert_not_called()
 
+
+    def test_production_read_permissions_are_not_a_false_send_denial(self):
+        import social_mcp as m
+        args={"provider":KEY[0],"conversation_id":KEY[2],"message_id":"mid"}
+        ctx={"send_authorized":False,"provider_verified":True,"production_eligible":True,
+             "draft_eligible":True,"latest_inbound":True,"newer_outbound_observed":False,"policy_blocked":False}
+        for scopes in (frozenset({m.SCOPE}),frozenset({m.SCOPE,m.WRITE_SCOPE})):
+            value=m.production_read_result("context",ctx,self.settings,args,scopes)
+            self.assertNotIn("send_authorized",value)
+            self.assertTrue(value["reply_submission_eligible"])
+            self.assertEqual(value["write_scope_present_on_read_request"],m.WRITE_SCOPE in scopes)
+            self.assertTrue(value["production_send_gate_enabled"])
+        status=m.production_read_result("status",{"status":"not_attempted","send_authorized":False},self.settings,args,{m.SCOPE})
+        self.assertNotIn("send_authorized",status)
+        self.assertEqual(status["status"],"not_attempted")
+        with patch.dict(os.environ,{"SOCIAL_MCP_PRODUCTION_SENDING_ENABLED":"false"}):
+            value=m.production_read_result("context",ctx,self.settings,args,{m.SCOPE,m.WRITE_SCOPE})
+            self.assertFalse(value["reply_submission_eligible"])
+        value=m.production_read_result("context",{**ctx,"policy_blocked":True},self.settings,args,{m.SCOPE,m.WRITE_SCOPE})
+        self.assertFalse(value["reply_submission_eligible"])
+        # No change to the actual OAuth write guard.
+        req={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pwc_social_send_reply","arguments":{**args,"text":"Synthetic"}}}
+        with patch("social_messaging.send_reply") as send:
+            r=m.dispatch(req,"demo",self.settings,frozenset({m.SCOPE}))
+            self.assertTrue(r["result"]["isError"])
+            send.assert_not_called()
+
+    def test_production_dispatch_queue_and_verified_delivery(self):
+        import social_mcp as m
+        args={"provider":KEY[0],"conversation_id":KEY[2],"message_id":"mid"}
+        raw_msg={"id":"mid","timestamp":self.msg["timestamp"],"provider":"instagram","chat_id":"canonical",
+                 "text":self.msg["text"],"is_sender":False}
+        raw_chat={**self.raw,"id":"canonical","provider":"instagram","type":"1to1",
+                  "is_1to1":True,"is_group":False,"is_readonly":False}
+        submitted=[]
+        def transport(path,text=None,**kw):
+            if path.endswith("/messages/send"):
+                submitted.append(text)
+                return {"id":"sent"}
+            if path.endswith("/messages/sent"):
+                return {**raw_msg,"id":"sent","text":submitted[0],"is_sender":True}
+            if path.endswith("/messages/mid"):
+                return raw_msg
+            if "/messages?limit=" in path:
+                return {"data":[raw_msg]}
+            return raw_chat
+        def call(name,values,scopes):
+            r=m.dispatch({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":values}},
+                         "demo",self.settings,frozenset(scopes))
+            self.assertFalse(r["result"].get("isError",False))
+            return json.loads(r["result"]["content"][0]["text"])
+        with patch("social_messaging.request",side_effect=transport):
+            ctx=call("pwc_social_get_conversation_context",{**args,"limit":20},{m.SCOPE})
+            self.assertTrue(ctx["reply_submission_eligible"])
+            self.assertEqual(call("pwc_social_get_reply_status",args,{m.SCOPE})["status"],"not_attempted")
+            queued=call("pwc_social_send_reply",{**args,"text":"Thanks for your enquiry."},{m.SCOPE,m.WRITE_SCOPE})
+            self.assertEqual(queued["status"],"queued")
+            self.assertEqual(submitted,[])
+            p.tick(self.settings)
+            self.assertEqual(submitted,[])
+            with patch("time.time",return_value=self.stamp+61):
+                p.tick(self.settings)
+                p.tick(self.settings)
+                self.assertEqual(call("pwc_social_get_reply_status",args,{m.SCOPE})["status"],"verified")
+            self.assertEqual(len(submitted),1)
+            self.assertIn(p.AI_SIGNATURE,submitted[0])
+
 if __name__=="__main__":
     unittest.main()
