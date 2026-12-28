@@ -150,6 +150,30 @@ def accepted_record(conn,event,settings):
         return bool(known)
     return active_subscription(conn,key) and bool(event.business_candidate or known)
 
+def readback_reason(raw_chat,projected,trigger):
+    """Distinguish confirmed newer turns from missing/inconsistent API history.
+    Never synthesize history by appending a webhook or retry a provider write.
+    """
+    try:
+        stamp=lambda x: datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
+        t=stamp(trigger["timestamp"])
+        newer=[m for m in projected if stamp(m["timestamp"])>t]
+        if any(m["direction"]=="outbound" and stamp(m["timestamp"])>=t for m in projected):
+            return "human_takeover"
+        if newer:
+            return "superseded_message"
+        matches=[m for m in projected if m["message_id"]==trigger["message_id"]]
+        if not matches:
+            return "trigger_missing_from_history"
+        if (len(matches)!=1 or matches[0]!=trigger
+            or sum(stamp(m["timestamp"])>=t for m in projected)!=1):
+            return "message_history_inconsistent"
+        if abs(stamp(raw_chat["last_message_timestamp"])-t)>1:
+            return "latest_message_not_verified"
+        return None
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return "history_schema_invalid"
+
 def history_reason(settings,key,raw_chat,canonical,raw_history,projected,trigger,allow_pending=False):
     if not production_key(settings[2],key) or not permitted_chat(raw_chat,key,canonical,allow_pending):
         return "chat_excluded"
@@ -239,8 +263,11 @@ def prepare_event(settings,key,mid,stamp,attempts=0):
         return finish("failed","preflight_unavailable")
     if not ctx.get("draft_eligible") or not ctx.get("production_eligible"):
         reason=ctx.get("reason") or ("human_takeover" if ctx.get("newer_outbound_observed") else "ineligible")
-        if reason=="latest_message_not_verified":
-            return finish("retry" if age<90 and attempts<8 else "failed",reason)
+        if reason in ("latest_message_not_verified","trigger_missing_from_history",
+                      "message_history_inconsistent","history_temporarily_empty"):
+            # Only read again, with a bounded deadline. No provider write is
+            # attempted on missing or inconsistent message history.
+            return finish("retry" if age<90 and attempts<10 else "failed",reason)
         if reason in ("history_schema_invalid","chat_schema_invalid","subscription_inactive"):
             return finish("failed",reason)
         return finish("skipped",reason)

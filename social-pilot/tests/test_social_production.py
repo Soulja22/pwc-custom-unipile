@@ -150,5 +150,32 @@ class ProductionTests(unittest.TestCase):
                 s.accept_pending(self.settings,PILOT,"canonical")
             transport.assert_called_once()
 
+
+    def test_readback_distinguishes_missing_trigger_from_superseded(self):
+        old={**self.msg,"message_id":"old","timestamp":iso(self.stamp-5)}
+        self.assertEqual(p.readback_reason(self.raw,[old],self.msg),"trigger_missing_from_history")
+        self.assertEqual(p.readback_reason(self.raw,[],self.msg),"trigger_missing_from_history")
+        self.assertIsNone(p.readback_reason(self.raw,[old,self.msg],self.msg))
+        newer={**self.msg,"message_id":"newer","timestamp":iso(self.stamp+1)}
+        self.assertEqual(p.readback_reason(self.raw,[old,newer],self.msg),"superseded_message")
+        self.assertEqual(p.readback_reason(self.raw,[old,{**newer,"direction":"outbound"}],self.msg),"human_takeover")
+        self.assertEqual(p.readback_reason(self.raw,[{**self.msg,"text":"changed"}],self.msg),"message_history_inconsistent")
+        self.raw["last_message_timestamp"]=iso(self.stamp-5)
+        self.assertEqual(p.readback_reason(self.raw,[self.msg],self.msg),"latest_message_not_verified")
+
+    def test_history_lag_retries_without_accept_or_write(self):
+        ctx={"production_eligible":False,"draft_eligible":False,"reason":"trigger_missing_from_history"}
+        with patch("social_messaging.get_context",return_value=ctx), patch("social_messaging.accept_pending") as accept:
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"retry")
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp),10),"failed")
+            accept.assert_not_called()
+        self.assertEqual(p.get_diagnostic(self.settings,KEY,"mid"),{"state":"failed","reason":"trigger_missing_from_history"})
+
+    def test_actual_superseded_turn_never_retried(self):
+        ctx={"production_eligible":False,"draft_eligible":False,"reason":"superseded_message"}
+        with patch("social_messaging.get_context",return_value=ctx), patch("social_messaging.accept_pending") as accept:
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"skipped")
+            accept.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

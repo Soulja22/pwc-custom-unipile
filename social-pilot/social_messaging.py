@@ -181,6 +181,16 @@ def get_context(settings,args,_allow_pending=False):
                   sum(datetime.fromisoformat(m["timestamp"])>=ts for m in messages)==1)
     optout = bool(OPT_OUT.search(trigger["text"]) or any(OPT_OUT.search(m["text"]) for m in messages if m["direction"]=="inbound"))
     blocked = policy_blocked(settings,key,optout)
+    if production:
+        if blocked:
+            return denied("opt_out")
+        if event.get("state")!="pending_context" or newer_outbound:
+            return denied("human_takeover")
+        consistency=social_production.readback_reason(raw_chat,messages,trigger)
+        if consistency:
+            return denied(consistency)
+        if not history["data"]:
+            return denied("history_temporarily_empty")
     reason=social_production.history_reason(settings,key,raw_chat,canonical,history,messages,trigger,_allow_pending) if production else None
     if production and (reason or blocked or newer_outbound or not latest):
         # Never expose private history of excluded production conversations.

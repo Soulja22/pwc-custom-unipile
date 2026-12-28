@@ -270,7 +270,7 @@ def tick(settings):
             state="failed"
         with conn:
             conn.execute("""UPDATE social_jobs SET state=?,due=? WHERE provider=? AND account=? AND chat=? AND message_id=?
-                AND state='claimed'""",(state,time.time()+(2 if state=="pending" and preflight=="retry" else min(60,10*(2**min(attempts,3)))))+row[:4])
+                AND state='claimed'""",(state,time.time()+(min(8,2+attempts) if state=="pending" and preflight=="retry" else min(60,10*(2**min(attempts,3)))))+row[:4])
         log.info("social_pilot native event outcome=%s",state)
 
 
