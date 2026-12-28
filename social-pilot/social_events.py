@@ -224,18 +224,34 @@ def tick(settings):
                 WHERE provider=? AND account=? AND chat=? AND message_id=?""",(now+90,)+row[:4])
         provider,account,chat,mid,eid,sid,stamp,attempts,url,encrypted=row
         state="failed"
+        preflight=None
         try:
             # Recheck the durable inbound state immediately before calling ChatGPT.
             fresh=conn.execute("""SELECT 1 FROM events e JOIN social_subscriptions s ON s.sid=?
                 WHERE e.provider=? AND e.account=? AND e.chat=? AND e.message_id=?
                 AND e.state='pending_context' AND s.active=1 AND s.expires>?""",(sid,)+row[:4]+(time.time(),)).fetchone()
+            preflight=None
             if fresh and social_production.production_key(settings[2],row[:3]):
                 try:
-                    import social_messaging
-                    ctx=social_messaging.get_context(settings,{"provider":provider,"conversation_id":chat,"message_id":mid,"limit":20})
-                    fresh=ctx["draft_eligible"]
+                    preflight=social_production.prepare_event(settings,row[:3],mid,stamp,attempts)
                 except Exception:
+                    social_production.diagnostic(settings,row[:3],mid,"failed","preflight_internal_error")
+                    preflight="failed"
+                # Report a technical failure to the same subscribed agent,
+                # using metadata only; its tool checks forbid a response.
+                if preflight=="retry":
+                    state="pending"
                     fresh=False
+                elif preflight=="skipped":
+                    fresh=False
+                elif preflight not in ("ready","failed"):
+                    fresh=False
+            # Recheck durable event/subscription after provider preflight.
+            if fresh:
+                fresh=conn.execute("""SELECT 1 FROM events e JOIN social_subscriptions s ON s.sid=?
+                    WHERE e.provider=? AND e.account=? AND e.chat=? AND e.message_id=?
+                    AND e.state='pending_context' AND s.active=1 AND s.expires>?""",
+                    (sid,)+row[:4]+(time.time(),)).fetchone()
             if fresh:
                 payload={"eventId":eid,"name":EVENT,"timestamp":stamp,
                          "data":{"provider":provider,"account_id":account,"conversation_id":chat,"message_id":mid},"cursor":None}
@@ -246,7 +262,7 @@ def tick(settings):
                 elif (status in (408,429) or 500<=status<600) and attempts<2:
                     state="pending"
             else:
-                state="cancelled"
+                state="pending" if preflight=="retry" else "cancelled"
         except (OSError,TimeoutError):
             # Do not blindly repeat a callback if delivery might already have occurred.
             state="uncertain"
@@ -254,7 +270,7 @@ def tick(settings):
             state="failed"
         with conn:
             conn.execute("""UPDATE social_jobs SET state=?,due=? WHERE provider=? AND account=? AND chat=? AND message_id=?
-                AND state='claimed'""",(state,time.time()+10*(2**attempts))+row[:4])
+                AND state='claimed'""",(state,time.time()+(2 if state=="pending" and preflight=="retry" else min(60,10*(2**min(attempts,3)))))+row[:4])
         log.info("social_pilot native event outcome=%s",state)
 
 
@@ -280,6 +296,9 @@ def verify_event(settings,args):
             AND direction='inbound'""",key+(mid,)).fetchone()
     if not row:
         raise ValueError("Unknown event")
+    diag=social_production.get_diagnostic(settings,key,mid) if social_production.production_key(settings[2],key) else None
     return {"verified":True,"provider":key[0],"account_id":key[1],"conversation_id":key[2],"message_id":mid,
-            "event_id":row[0],"timestamp":row[1],"state":row[2],"draft_eligible":row[2]=="pending_context" and 0 <= time.time()-datetime.fromisoformat(row[1]).timestamp() <= 900,
+            "event_id":row[0],"timestamp":row[1],"state":row[2],"draft_eligible":row[2]=="pending_context" and 0 <= time.time()-datetime.fromisoformat(row[1]).timestamp() <= 900
+                and not (diag and diag["state"] in ("failed","skipped")),
+            **({"production_diagnostic":diag} if diag else {}),
             "send_authorized":False}

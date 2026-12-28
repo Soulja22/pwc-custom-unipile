@@ -37,7 +37,7 @@ class ProductionTests(unittest.TestCase):
             c.execute("INSERT INTO social_subscriptions VALUES (?,?,?,?,?,?,?,?,1)",("sub",)+MARK+("https://callback.example.test/","fake",self.start,time.time()+300))
             c.execute("CREATE TABLE events(provider TEXT, account TEXT, chat TEXT,event_id TEXT,message_id TEXT,stamp TEXT,direction TEXT,state TEXT)")
             c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",KEY+("evt","mid",iso(self.stamp),"inbound","pending_context"))
-        self.raw={"is_archived":False,"muted_until":False,"restrictions":[],"user_id":"user","user":{"id":"user","type":"individual"},
+        self.raw={"is_archived":False,"muted_until":False,"folders":["INBOX_INSTAGRAM_GENERAL"],"restrictions":[],"user_id":"user","user":{"id":"user","type":"individual"},
                   "last_message_timestamp":iso(self.stamp)}
         self.msg={"message_id":"mid","timestamp":iso(self.stamp),"direction":"inbound","text":"I'm interested in property investment, can you help?","text_truncated":False}
         self.history={"data":[self.msg],"next_cursor":None}
@@ -60,7 +60,8 @@ class ProductionTests(unittest.TestCase):
         self.assertTrue(self.eligible())
         self.history["next_cursor"]="next"
         self.assertFalse(self.eligible())
-        self.history["next_cursor"]=None
+        del self.history["next_cursor"]
+        self.assertTrue(self.eligible())
         self.history["data"].insert(0,{"message_id":"old","timestamp":iso(self.start-1),"direction":"inbound","text":"hello","text_truncated":False})
         self.assertFalse(self.eligible())
 
@@ -97,6 +98,57 @@ class ProductionTests(unittest.TestCase):
             send.assert_called_once()
             self.assertTrue(send.call_args.kwargs["_queued"])
             self.assertIn(p.AI_SIGNATURE,send.call_args.args[1]["text"])
+
+
+    def test_pending_request_allowed_for_preflight_only(self):
+        self.raw["folders"]=["PENDING"]
+        self.raw["restrictions"]=["send_message"]
+        self.assertFalse(self.eligible())
+        self.assertIsNone(p.history_reason(self.settings,KEY,self.raw,"canonical",self.history,self.history["data"],self.msg,True))
+        self.raw["restrictions"]=["send_message","other"]
+        self.assertFalse(p.permitted_chat(self.raw,KEY,"canonical",True))
+        self.raw["folders"]=["SPAM"]
+        self.raw["restrictions"]=[]
+        self.assertFalse(p.permitted_chat(self.raw,KEY,"canonical",True))
+
+    def test_automatic_request_acceptance_once_and_readback(self):
+        ctx={"production_eligible":True,"draft_eligible":True,"request_pending":True,"_participant_id":"user",
+             "canonical_chat_id":"canonical","trigger":self.msg}
+        with patch("social_messaging.get_context",return_value=ctx) as read, patch("social_messaging.accept_pending") as accept:
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"retry")
+            accept.assert_called_once_with(self.settings,KEY,"canonical")
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp),1),"retry")
+            accept.assert_called_once()
+            read.return_value={**ctx,"request_pending":False}
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp),2),"ready")
+        self.assertEqual(p.acceptance_state(self.settings,KEY),("user","verified"))
+        self.assertEqual(p.get_diagnostic(self.settings,KEY,"mid")["reason"],"request_accepted_verified")
+
+    def test_uncertain_acceptance_is_not_repeated(self):
+        ctx={"production_eligible":True,"draft_eligible":True,"request_pending":True,"_participant_id":"user",
+             "canonical_chat_id":"canonical","trigger":self.msg}
+        with patch("social_messaging.get_context",return_value=ctx), patch("social_messaging.accept_pending",side_effect=TimeoutError()) as accept:
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"retry")
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp),1),"retry")
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp),8),"failed")
+            accept.assert_called_once()
+        self.assertEqual(p.get_diagnostic(self.settings,KEY,"mid")["reason"],"request_accept_readback_unconfirmed")
+
+    def test_excluded_and_disabled_never_accept(self):
+        ctx={"production_eligible":False,"draft_eligible":False,"reason":"historical_conversation"}
+        with patch("social_messaging.get_context",return_value=ctx), patch("social_messaging.accept_pending") as accept:
+            self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"skipped")
+            with patch.dict(os.environ,{"SOCIAL_MCP_PRODUCTION_SENDING_ENABLED":"false"}):
+                self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"skipped")
+            accept.assert_not_called()
+
+    def test_provider_request_path_and_scope(self):
+        with patch("social_messaging.request",return_value={"id":"canonical"}) as transport:
+            s.accept_pending(self.settings,KEY,"canonical")
+            transport.assert_called_once_with("acc_demo/inboxes/PENDING/chats/canonical/accept",accept=True)
+            with self.assertRaises(ValueError):
+                s.accept_pending(self.settings,PILOT,"canonical")
+            transport.assert_called_once()
 
 if __name__=="__main__":
     unittest.main()

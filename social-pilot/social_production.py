@@ -9,6 +9,8 @@ import json
 import os
 import re
 import sqlite3
+import logging
+from urllib.error import HTTPError
 import time
 from contextlib import closing
 from datetime import datetime
@@ -18,6 +20,8 @@ MARKER = "new-business-enquiries"
 DELAY_SECONDS = 60
 MAX_REPLY_AGE = 180
 AI_SIGNATURE = "Angel | AI assistant to Dr Daniel Moses, Property Wealth Corporation"
+ACCEPTED_FOLDERS = frozenset({"INBOX","INBOX_INSTAGRAM_GENERAL","INBOX_INSTAGRAM_PRIMARY"})
+log = logging.getLogger("uvicorn.error")
 BUSINESS = re.compile(r"\b(?:property investment|property invest(?:ing|or)|real estate invest(?:ment|ing)|buy.to.let|rent.to.rent|fractional (?:property|real estate)|property (?:mentorship|coaching|training|course|consultation|business club|wealth)|PWBC|property wealth corporation|property masterclass|investment (?:consultation|mentorship|course)|book (?:a|an|the) (?:property|discovery|introductory) (?:call|consultation))\b",re.I)
 INTENT = re.compile(r"\?|(?:\b(?:interested|enquir(?:y|e|ing)|inquir(?:y|e|ing)|learn more|want to|looking (?:to|for)|how (?:can|do|much)|can you|could you|would like|tell me|please|information|details|sign up|join|help me|book|register|start)\b)",re.I)
 PERSONAL = re.compile(r"\b(?:family|mum|mom|dad|brother|sister|cousin|auntie|uncle|my wife|my husband|your wife|your husband|your children|your kids|happy birthday|love you|miss you|our friendship|private matter|personal matter|don't reply|do not reply|don't automate|human only|speak to (?:daniel|a human)|talk to (?:daniel|a human)|scam|fraud|complaint|refund|lawsuit|legal dispute)\b",re.I)
@@ -48,19 +52,47 @@ def production_key(allowed,key):
 def candidate(text):
     return isinstance(text,str) and 0<len(text)<=6000 and bool(BUSINESS.search(text) and INTENT.search(text)) and not PERSONAL.search(text)
 
-def permitted_chat(raw,key,canonical):
+def chat_state(raw):
+    folders=raw.get("folders")
+    restrictions=raw.get("restrictions",[])
+    if not isinstance(folders,list) or not folders or not all(isinstance(x,str) for x in folders):
+        return "excluded"
+    if not isinstance(restrictions,list) or not all(isinstance(x,str) for x in restrictions):
+        return "excluded"
+    f=set(folders)
+    if f=={"PENDING"} and set(restrictions)<={"send_message"}:
+        return "pending"
+    if f<=ACCEPTED_FOLDERS and not restrictions:
+        return "accepted"
+    return "excluded"
+
+def permitted_chat(raw,key,canonical,allow_pending=False):
     try:
         denied=json.loads(os.getenv("SOCIAL_MCP_PERSONAL_IDS_JSON","[]"))
         if not isinstance(denied,list) or any(not isinstance(x,str) for x in denied):
             return False
+        denied={x.strip().lstrip("@").casefold() for x in denied}
     except (TypeError,ValueError):
         return False
     user=raw.get("user")
     if not isinstance(user,dict) or not isinstance(raw.get("user_id"),str) or user.get("id")!=raw["user_id"]:
         return False
+    identities=(key[2],canonical,raw["user_id"],user.get("public_identifier"))
     return (raw.get("is_archived") is False and raw.get("muted_until") is False
-            and not raw.get("restrictions") and user.get("type")=="individual"
-            and not any(x in denied for x in (key[2],canonical,raw["user_id"],user.get("public_identifier"))))
+            and (chat_state(raw)=="accepted" or (allow_pending and chat_state(raw)=="pending"))
+            and user.get("type")=="individual"
+            and not any(isinstance(x,str) and x.strip().lstrip("@").casefold() in denied for x in identities))
+
+def history_complete(history,projected):
+    # Unipile's cursor pagination omits next_cursor on its final page.
+    # An opaque nonempty cursor, malformed cursor/count, or filtered message
+    # means we cannot prove the entire new conversation is available.
+    data=history.get("data")
+    cursor=history.get("next_cursor")
+    total=history.get("total_count")
+    return (isinstance(data,list) and bool(data) and (cursor is None or cursor=="")
+            and len(projected)==len(data) and len({m["message_id"] for m in projected})==len(projected)
+            and (total is None or (type(total) is int and total==len(data))))
 
 def ledger_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS social_reply_ledger (
@@ -71,6 +103,31 @@ def ledger_schema(conn):
         provider TEXT NOT NULL,account TEXT NOT NULL,chat TEXT NOT NULL,message_id TEXT NOT NULL,
         encrypted BLOB NOT NULL,due REAL NOT NULL,deadline REAL NOT NULL,
         PRIMARY KEY(provider,account,chat,message_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS social_request_acceptance (
+        provider TEXT NOT NULL,account TEXT NOT NULL,chat TEXT NOT NULL,
+        message_id TEXT NOT NULL,participant TEXT NOT NULL,state TEXT NOT NULL,
+        PRIMARY KEY(provider,account,chat))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS social_production_diagnostics (
+        provider TEXT NOT NULL,account TEXT NOT NULL,chat TEXT NOT NULL,message_id TEXT NOT NULL,
+        state TEXT NOT NULL,reason TEXT NOT NULL,updated REAL NOT NULL,
+        PRIMARY KEY(provider,account,chat,message_id))""")
+
+def diagnostic(settings,key,mid,state,reason):
+    with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
+        ledger_schema(conn)
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO social_production_diagnostics VALUES (?,?,?,?,?,?,?)",
+                         key+(mid,state,reason,time.time()))
+    log.info("social_production diagnostic state=%s reason=%s",state,reason)
+
+def get_diagnostic(settings,key,mid):
+    if not settings or not settings[1].exists():
+        return None
+    with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
+        ledger_schema(conn)
+        row=conn.execute("""SELECT state,reason FROM social_production_diagnostics WHERE
+            provider=? AND account=? AND chat=? AND message_id=?""",key+(mid,)).fetchone()
+    return {"state":row[0],"reason":row[1]} if row else None
 
 def active_subscription(conn,key):
     m=(key[0],key[1],MARKER)
@@ -93,42 +150,144 @@ def accepted_record(conn,event,settings):
         return bool(known)
     return active_subscription(conn,key) and bool(event.business_candidate or known)
 
-def history_allowed(settings,key,raw_chat,canonical,raw_history,projected,trigger):
-    if not production_key(settings[2],key) or not permitted_chat(raw_chat,key,canonical):
-        return False
-    # Never infer eligibility from a partial history or the unreliable created_at.
-    if "next_cursor" not in raw_history or raw_history.get("next_cursor") or len(projected)!=len(raw_history["data"]) or not projected:
-        return False
+def history_reason(settings,key,raw_chat,canonical,raw_history,projected,trigger,allow_pending=False):
+    if not production_key(settings[2],key) or not permitted_chat(raw_chat,key,canonical,allow_pending):
+        return "chat_excluded"
+    if not history_complete(raw_history,projected):
+        return "history_incomplete"
     try:
         stamp=lambda x: datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
         t=stamp(trigger["timestamp"])
         if not start()<=t<=time.time() or time.time()-t>MAX_REPLY_AGE:
-            return False
+            return "stale_message"
         if abs(stamp(raw_chat["last_message_timestamp"])-t)>1:
-            return False
-        if any(stamp(m["timestamp"])<start() or m["text_truncated"] or not m["text"].strip()
-               or PERSONAL.search(m["text"]) or m["text"].startswith("Unsupported message type:")
-               for m in projected):
-            return False
+            return "latest_message_not_verified"
+        if any(stamp(m["timestamp"])<start() for m in projected):
+            return "historical_conversation"
+        if any(m["text_truncated"] or not m["text"].strip() or PERSONAL.search(m["text"])
+               or m["text"].startswith("Unsupported message type:") for m in projected):
+            return "personal_or_unsupported_content"
     except (KeyError,TypeError,ValueError,OverflowError):
-        return False
+        return "history_schema_invalid"
     if not any(m["direction"]=="inbound" and candidate(m["text"]) for m in projected):
-        return False
+        return "no_verified_business_intent"
     with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
         ledger_schema(conn)
         if not active_subscription(conn,key):
-            return False
+            return "subscription_inactive"
         sent={r[0] for r in conn.execute("""SELECT provider_message_id FROM social_reply_ledger
             WHERE provider=? AND account=? AND chat=? AND state='verified'""",key) if r[0]}
-        # A single manual outbound, even if older than this message, holds the
-        # thread. Prior AI replies must be verifiably ours, never inferred.
         if any(m["direction"]=="outbound" and m["message_id"] not in sent for m in projected):
-            return False
+            return "human_takeover"
         if conn.execute("""SELECT 1 FROM social_reply_ledger WHERE provider=? AND account=? AND chat=?
             AND state IN ('uncertain','accepted','submitting','reserved') AND message_id<>?""",
             key+(trigger["message_id"],)).fetchone():
-            return False
-    return True
+            return "unresolved_reply_attempt"
+    return None
+
+def history_allowed(settings,key,raw_chat,canonical,raw_history,projected,trigger,allow_pending=False):
+    return history_reason(settings,key,raw_chat,canonical,raw_history,projected,trigger,allow_pending) is None
+
+def acceptance_state(settings,key):
+    with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
+        ledger_schema(conn)
+        return conn.execute("""SELECT participant,state FROM social_request_acceptance WHERE
+            provider=? AND account=? AND chat=?""",key).fetchone()
+
+def reserve_acceptance(settings,key,mid,participant):
+    with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
+        ledger_schema(conn)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row=conn.execute("""SELECT state FROM events WHERE provider=? AND account=? AND chat=?
+                AND message_id=? AND direction='inbound'""",key+(mid,)).fetchone()
+            if row!=("pending_context",) or not enabled() or not active_subscription(conn,key):
+                return False
+            return conn.execute("""INSERT OR IGNORE INTO social_request_acceptance
+                VALUES (?,?,?,?,?,'submitting')""",key+(mid,participant)).rowcount==1
+
+def acceptance_transition(settings,key,state):
+    with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
+        ledger_schema(conn)
+        with conn:
+            conn.execute("""UPDATE social_request_acceptance SET state=? WHERE provider=? AND account=? AND chat=?""",
+                         (state,)+key)
+
+def prepare_event(settings,key,mid,stamp,attempts=0):
+    """Only the authenticated native-event worker may accept a new request.
+    Read-only MCP tools never mutate inboxes. POST once; retries are read-only.
+    On technical failure notify the same agent with metadata, never a reply.
+    """
+    import social_messaging as messaging
+    args={"provider":key[0],"conversation_id":key[2],"message_id":mid,"limit":20}
+    def finish(state,reason):
+        diagnostic(settings,key,mid,state,reason)
+        return state
+    age=time.time()-datetime.fromisoformat(stamp).timestamp()
+    if not enabled():
+        return finish("skipped","production_disabled")
+    if age<0 or age>MAX_REPLY_AGE:
+        return finish("failed","preflight_expired")
+    try:
+        ctx=messaging.get_context(settings,args,_allow_pending=True)
+    except HTTPError as exc:
+        reason="provider_http_"+str(exc.code)
+        return finish("retry" if age<90 and attempts<8 and (exc.code in (404,408,429) or exc.code>=500) else "failed",reason)
+    except (OSError,TimeoutError):
+        return finish("retry" if age<90 and attempts<8 else "failed","provider_read_unavailable")
+    except Exception:
+        return finish("failed","preflight_unavailable")
+    if not ctx.get("draft_eligible") or not ctx.get("production_eligible"):
+        reason=ctx.get("reason") or ("human_takeover" if ctx.get("newer_outbound_observed") else "ineligible")
+        if reason=="latest_message_not_verified":
+            return finish("retry" if age<90 and attempts<8 else "failed",reason)
+        if reason in ("history_schema_invalid","chat_schema_invalid","subscription_inactive"):
+            return finish("failed",reason)
+        return finish("skipped",reason)
+    prior=acceptance_state(settings,key)
+    participant=ctx.get("_participant_id")
+    if prior and prior[0]!=participant:
+        return finish("failed","request_identity_changed")
+    if not ctx.get("request_pending"):
+        if prior and prior[1]!="verified":
+            acceptance_transition(settings,key,"verified")
+        return finish("ready","request_accepted_verified" if prior else "inbox_ready")
+    if not candidate(ctx.get("trigger",{}).get("text")):
+        return finish("skipped","pending_request_not_explicit_business")
+    if not participant or not ctx.get("canonical_chat_id"):
+        return finish("failed","request_identity_unverified")
+    if prior:
+        # Never retry the accept POST, even after a crash or ambiguous timeout.
+        if prior[1]=="rejected":
+            return finish("failed","request_accept_rejected")
+        if age<90 and attempts<8:
+            return finish("retry","request_accept_readback_pending")
+        return finish("failed","request_accept_readback_unconfirmed")
+    if not reserve_acceptance(settings,key,mid,participant):
+        return finish("skipped","request_changed_before_accept")
+    try:
+        fresh=messaging.get_context(settings,args,_allow_pending=True)
+        if (not fresh.get("production_eligible") or not fresh.get("draft_eligible")
+            or fresh.get("_participant_id")!=participant or not fresh.get("request_pending")
+            or fresh.get("canonical_chat_id")!=ctx["canonical_chat_id"]):
+            acceptance_transition(settings,key,"rejected")
+            return finish("skipped","request_changed_before_accept")
+    except Exception:
+        acceptance_transition(settings,key,"rejected")
+        return finish("failed","request_accept_final_check_failed")
+    try:
+        messaging.accept_pending(settings,key,fresh["canonical_chat_id"])
+        acceptance_transition(settings,key,"accepted")
+    except HTTPError as exc:
+        # Only definite rejections close the attempt; ambiguous errors are
+        # followed by bounded readback, never another POST.
+        if exc.code in (400,401,403,405,422):
+            acceptance_transition(settings,key,"rejected")
+            return finish("failed","request_accept_http_"+str(exc.code))
+        acceptance_transition(settings,key,"uncertain")
+    except Exception:
+        acceptance_transition(settings,key,"uncertain")
+    return finish("retry","request_accept_readback_pending")
 
 def enabled():
     return os.getenv("SOCIAL_MCP_PRODUCTION_SENDING_ENABLED")=="true"
@@ -202,13 +361,22 @@ def tick(settings):
 def health(settings):
     out={"production_configured":bool(settings and marker(settings[2]) in settings[2]),
          "production_sending_enabled":enabled(), "production_subscription_active":False,
-         "production_queued":0,"production_verified_replies":0,"production_reply_delay_seconds":DELAY_SECONDS}
+         "production_queued":0,"production_verified_replies":0,"production_reply_delay_seconds":DELAY_SECONDS,
+         "production_auto_accept_enabled":enabled(),
+         "production_requests_accepted":0,"production_preflight_failures":0,
+         "production_preflight_skips":0,"production_recent_diagnostics":{}}
     if settings and settings[1].exists() and out["production_configured"]:
         with closing(sqlite3.connect(settings[1],timeout=2)) as conn:
             ledger_schema(conn)
             m=marker(settings[2])
             out["production_subscription_active"]=active_subscription(conn,m)
             out["production_queued"]=conn.execute("SELECT count(*) FROM social_delayed_replies").fetchone()[0]
+            out["production_requests_accepted"]=conn.execute("SELECT count(*) FROM social_request_acceptance WHERE state='verified'").fetchone()[0]
+            out["production_preflight_failures"]=conn.execute("SELECT count(*) FROM social_production_diagnostics WHERE state='failed'").fetchone()[0]
+            out["production_preflight_skips"]=conn.execute("SELECT count(*) FROM social_production_diagnostics WHERE state='skipped'").fetchone()[0]
+            out["production_recent_diagnostics"]={r[0]+":"+r[1]:r[2] for r in conn.execute(
+                """SELECT state,reason,count(*) FROM social_production_diagnostics WHERE updated>?
+                GROUP BY state,reason""",(time.time()-86400,))}
             exact=[k[2] for k in settings[2] if k[:2]==m[:2] and k[2]!=MARKER]
             if exact:
                 out["production_verified_replies"]=conn.execute("SELECT count(*) FROM social_reply_ledger WHERE provider=? AND account=? AND state='verified' AND chat NOT IN ("+",".join("?" for _ in exact)+")",m[:2]+tuple(exact)).fetchone()[0]
