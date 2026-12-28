@@ -97,7 +97,7 @@ class ProductionTests(unittest.TestCase):
             p.tick(self.settings)
             send.assert_called_once()
             self.assertTrue(send.call_args.kwargs["_queued"])
-            self.assertIn(p.AI_SIGNATURE,send.call_args.args[1]["text"])
+            self.assertIn(p.PWC_SIGNATURE,send.call_args.args[1]["text"])
 
 
     def test_pending_request_allowed_for_preflight_only(self):
@@ -286,7 +286,17 @@ class ProductionTests(unittest.TestCase):
                 p.tick(self.settings)
                 self.assertEqual(call("pwc_social_get_reply_status",args,{m.SCOPE})["status"],"verified")
             self.assertEqual(len(submitted),1)
-            self.assertIn(p.AI_SIGNATURE,submitted[0])
+            self.assertIn(p.PWC_SIGNATURE,submitted[0])
+
+    def test_instagram_production_signature(self):
+        self.assertEqual(p.signed_reply("Thank you."),"Thank you.\n\nDr Daniel Moses\nProperty Wealth Corporation")
+        signed=p.signed_reply("Thank you.")
+        self.assertEqual(p.signed_reply(signed),signed)
+        self.assertEqual(p.signed_reply("Thank you.\n\n"+p.LEGACY_SIGNATURE),signed)
+        # Signature normalization does not remove a truthful answer to an
+        # explicit question about automation or who is responding.
+        self.assertEqual(p.signed_reply("This account uses automated assistance."),
+                         "This account uses automated assistance.\n\n"+p.PWC_SIGNATURE)
 
 if __name__=="__main__":
     unittest.main()

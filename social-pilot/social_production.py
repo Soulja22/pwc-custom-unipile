@@ -19,7 +19,8 @@ from webhooks import identifier
 MARKER = "new-business-enquiries"
 DELAY_SECONDS = 60
 MAX_REPLY_AGE = 180
-AI_SIGNATURE = "Angel | AI assistant to Dr Daniel Moses, Property Wealth Corporation"
+PWC_SIGNATURE = "Dr Daniel Moses\nProperty Wealth Corporation"
+LEGACY_SIGNATURE = "Angel | AI assistant to Dr Daniel Moses, Property Wealth Corporation"
 ACCEPTED_FOLDERS = frozenset({"INBOX","INBOX_INSTAGRAM_GENERAL","INBOX_INSTAGRAM_PRIMARY"})
 log = logging.getLogger("uvicorn.error")
 BUSINESS = re.compile(r"\b(?:property investment|property invest(?:ing|or)|real estate invest(?:ment|ing)|buy.to.let|rent.to.rent|fractional (?:property|real estate)|property (?:mentorship|coaching|training|course|consultation|business club|wealth)|PWBC|property wealth corporation|property masterclass|investment (?:consultation|mentorship|course)|book (?:a|an|the) (?:property|discovery|introductory) (?:call|consultation))\b",re.I)
@@ -319,6 +320,16 @@ def prepare_event(settings,key,mid,stamp,attempts=0):
 def enabled():
     return os.getenv("SOCIAL_MCP_PRODUCTION_SENDING_ENABLED")=="true"
 
+def signed_reply(text):
+    text=text.strip()
+    # Normalise an old generated footer during the coordinated rollout.
+    # Do not remove substantive or truthful content from the reply.
+    if text.endswith(LEGACY_SIGNATURE):
+        text=text[:-len(LEGACY_SIGNATURE)].rstrip()
+    if text.endswith(PWC_SIGNATURE):
+        return text
+    return text+"\n\n"+PWC_SIGNATURE
+
 def queue_reply(settings,key,mid,text,context):
     from social_events import cipher
     stamp=datetime.fromisoformat(context["timestamp"]).timestamp()
@@ -326,10 +337,9 @@ def queue_reply(settings,key,mid,text,context):
     deadline=stamp+MAX_REPLY_AGE
     if not enabled() or time.time()>deadline:
         return {"status":"blocked","reason":"production_disabled_or_stale"}
-    if AI_SIGNATURE not in text:
-        text=text.strip()+"\n\n"+AI_SIGNATURE
+    text=signed_reply(text)
     if len(text)>1800:
-        return {"status":"blocked","reason":"reply_too_long_with_disclosure"}
+        return {"status":"blocked","reason":"reply_too_long_with_signature"}
     encrypted=cipher().encrypt(text.encode("utf-8"))
     with closing(sqlite3.connect(settings[1],timeout=3)) as conn:
         ledger_schema(conn)
