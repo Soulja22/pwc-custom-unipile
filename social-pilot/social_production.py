@@ -264,11 +264,11 @@ def prepare_event(settings,key,mid,stamp,attempts=0):
     if not ctx.get("draft_eligible") or not ctx.get("production_eligible"):
         reason=ctx.get("reason") or ("human_takeover" if ctx.get("newer_outbound_observed") else "ineligible")
         if reason in ("latest_message_not_verified","trigger_missing_from_history",
-                      "message_history_inconsistent","history_temporarily_empty"):
+                      "message_history_inconsistent","history_temporarily_empty","inbox_state_inconsistent"):
             # Only read again, with a bounded deadline. No provider write is
             # attempted on missing or inconsistent message history.
             return finish("retry" if age<90 and attempts<10 else "failed",reason)
-        if reason in ("history_schema_invalid","chat_schema_invalid","subscription_inactive"):
+        if reason in ("history_schema_invalid","chat_schema_invalid","subscription_inactive","inbox_identity_mismatch"):
             return finish("failed",reason)
         return finish("skipped",reason)
     prior=acceptance_state(settings,key)

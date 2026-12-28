@@ -177,5 +177,49 @@ class ProductionTests(unittest.TestCase):
             self.assertEqual(p.prepare_event(self.settings,KEY,"mid",iso(self.stamp)),"skipped")
             accept.assert_not_called()
 
+
+    def test_current_inbox_can_reconcile_stale_pending_chat(self):
+        base={**self.raw,"provider":"instagram","id":"canonical","type":"1to1",
+              "is_1to1":True,"is_group":False,"is_readonly":False}
+        old={**base,"folders":["PENDING"],"restrictions":["send_message"],"last_message_timestamp":iso(self.stamp-5)}
+        with patch("social_messaging.request",side_effect=[{"data":[base]},{"data":[]}]):
+            self.assertEqual(s.reconcile_chat(old,KEY,"canonical",iso(self.stamp)),base)
+        pending={**base,"folders":["PENDING"],"restrictions":["send_message"]}
+        with patch("social_messaging.request",side_effect=[{"data":[base]},{"data":[pending]}]):
+            with self.assertRaisesRegex(s.ReadbackMismatch,"inbox_state_inconsistent"):
+                s.reconcile_chat(old,KEY,"canonical",iso(self.stamp))
+        foreign={**base,"user_id":"other","user":{"id":"other","type":"individual"}}
+        with patch("social_messaging.request",side_effect=[{"data":[foreign]}]):
+            with self.assertRaisesRegex(s.ReadbackMismatch,"inbox_identity_mismatch"):
+                s.reconcile_chat(old,KEY,"canonical",iso(self.stamp))
+        restricted={**old,"restrictions":["send_message","other"]}
+        with patch("social_messaging.request") as read:
+            self.assertEqual(s.reconcile_chat(restricted,KEY,"canonical",iso(self.stamp)),restricted)
+            read.assert_not_called()
+
+    def test_history_fallback_crosschecks_current_trigger(self):
+        def raw(m):
+            return {"id":m["message_id"],"timestamp":m["timestamp"],"provider":"instagram",
+                "chat_id":"canonical","text":m["text"],"is_sender":m["direction"]=="outbound"}
+        old={**self.msg,"message_id":"old","timestamp":iso(self.stamp-5)}
+        stale={"data":[raw(old)]}
+        current={"data":[raw(self.msg),raw(old)]}
+        path="acc_demo/chats/canonical/messages"
+        with patch("social_messaging.request",side_effect=[current,{"data":[raw(self.msg)],"next_cursor":"more"}]) as read:
+            h,m=s.reconcile_history(path,"instagram","canonical",20,stale,[old],self.msg,self.raw)
+            self.assertEqual(h,current)
+            self.assertEqual(m,[old,self.msg])
+            self.assertEqual(read.call_count,2)
+        newer={**self.msg,"message_id":"newer","direction":"outbound","timestamp":iso(self.stamp+1)}
+        with patch("social_messaging.request",side_effect=[current,{"data":[raw(newer)]}]):
+            with self.assertRaisesRegex(s.ReadbackMismatch,"human_takeover"):
+                s.reconcile_history(path,"instagram","canonical",20,stale,[old],self.msg,self.raw)
+        with patch("social_messaging.request",side_effect=[{"data":[raw(self.msg)]}]):
+            with self.assertRaisesRegex(s.ReadbackMismatch,"message_history_inconsistent"):
+                s.reconcile_history(path,"instagram","canonical",20,stale,[old],self.msg,self.raw)
+        with patch("social_messaging.request") as read:
+            s.reconcile_history(path,"instagram","canonical",20,{"data":[raw(old)],"next_cursor":"more"},[old],self.msg,self.raw)
+            read.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

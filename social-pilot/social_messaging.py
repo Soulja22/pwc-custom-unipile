@@ -50,7 +50,7 @@ def request(path, text=None, *, accept=False):
     key = os.getenv(READ_KEY)
     if not key:
         raise RuntimeError("Dedicated provider key missing")
-    headers = {"X-API-KEY":key, "Accept":"application/json"}
+    headers = {"X-API-KEY":key, "Accept":"application/json", "Cache-Control":"no-cache"}
     body = None
     method = "GET"
     if accept:
@@ -93,7 +93,66 @@ def canonical_chat(key):
     return canonical
 
 
-def verified_chat(key,production=False,allow_pending=False):
+class ReadbackMismatch(ValueError):
+    pass
+
+def same_identity(raw,other,key,canonical):
+    return (isinstance(other,dict) and other.get("id")==canonical
+        and other.get("provider")==key[0] and other.get("user_id")==raw.get("user_id")
+        and isinstance(other.get("user"),dict) and other["user"].get("id")==raw.get("user_id")
+        and other.get("is_1to1") is True and other.get("is_group") is False
+        and other.get("is_readonly") is False and other.get("type")=="1to1")
+
+def reconcile_chat(raw,key,canonical,event_stamp):
+    """Use a positive, exact current inbox record when a direct read is stale.
+    Never change permissions, merge different participants, or override a
+    current conflicting restriction. Both accepted and pending views are
+    checked before relying on an alternate record.
+    """
+    if not social_production.permitted_chat(raw,key,canonical,True):
+        return raw
+    ts=lambda x: datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
+    target=ts(event_stamp)
+    direct=ts(raw["last_message_timestamp"])
+    if direct>target+1:
+        raise ReadbackMismatch("superseded_message")
+    if abs(direct-target)<=1 and social_production.chat_state(raw)=="accepted":
+        return raw
+    records=[]
+    for inbox in ("INBOX","PENDING"):
+        page=request(quote(key[1],safe="")+"/inboxes/"+inbox+"/chats?limit=20")
+        if not isinstance(page,dict) or not isinstance(page.get("data"),list):
+            raise ReadbackMismatch("inbox_state_inconsistent")
+        matches=[x for x in page["data"] if isinstance(x,dict) and x.get("id")==canonical]
+        if len(matches)>1:
+            raise ReadbackMismatch("inbox_state_inconsistent")
+        if matches:
+            item=matches[0]
+            if not same_identity(raw,item,key,canonical):
+                raise ReadbackMismatch("inbox_identity_mismatch")
+            state=social_production.chat_state(item)
+            if state!=("accepted" if inbox=="INBOX" else "pending") or not social_production.permitted_chat(item,key,canonical,True):
+                raise ReadbackMismatch("inbox_state_inconsistent")
+            observed=ts(item["last_message_timestamp"])
+            if observed>target+1:
+                raise ReadbackMismatch("superseded_message")
+            if abs(observed-target)<=1:
+                records.append(item)
+    if len(records)>1:
+        raise ReadbackMismatch("inbox_state_inconsistent")
+    if len(records)==1:
+        fresh=records[0]
+        # A current pending listing must never override a direct accepted
+        # record or authorise an acceptance based on conflicting views.
+        if social_production.chat_state(fresh)=="pending" and social_production.chat_state(raw)=="accepted":
+            raise ReadbackMismatch("inbox_state_inconsistent")
+        return fresh
+    if abs(direct-target)<=1 and social_production.chat_state(raw)=="pending":
+        # Do not accept from an uncorroborated pending snapshot.
+        raise ReadbackMismatch("inbox_state_inconsistent")
+    raise ReadbackMismatch("latest_message_not_verified")
+
+def verified_chat(key,production=False,allow_pending=False,event_stamp=None):
     provider,account,webhook_chat = key
     raw = request(path_for(account,webhook_chat))
     canonical = identifier(raw.get("id")) if production else canonical_chat(key)
@@ -103,6 +162,8 @@ def verified_chat(key,production=False,allow_pending=False):
         or not isinstance(raw.get("folders"),list)):
         raise ValueError("Conversation identity not verified")
     if production:
+        if event_stamp is not None:
+            raw=reconcile_chat(raw,key,canonical,event_stamp)
         if not social_production.permitted_chat(raw,key,canonical,allow_pending):
             return canonical,raw,False
     elif "INBOX" not in raw["folders"] or any(x in raw["folders"] for x in ("SPAM","TRASH")):
@@ -127,6 +188,42 @@ def project(raw, provider, canonical):
             "direction":"outbound" if raw["is_sender"] else "inbound",
             "text":text[:6000],"text_truncated":len(text)>6000}
 
+
+def project_history(history,provider,canonical,limit):
+    if not isinstance(history,dict) or not isinstance(history.get("data"),list) or len(history["data"])>limit:
+        raise ValueError("History schema mismatch")
+    messages=[p for item in history["data"] if (p:=project(item,provider,canonical)) is not None]
+    messages.sort(key=lambda m:datetime.fromisoformat(m["timestamp"]))
+    return messages
+
+def reconcile_history(path,provider,canonical,limit,history,messages,trigger,raw_chat):
+    """Fallback only when the requested trigger is missing from a complete
+    stale snapshot. Confirm all overlapping messages and a separate newest
+    message read. Never fabricate messages or assume truncated pages complete.
+    """
+    reason=social_production.readback_reason(raw_chat,messages,trigger)
+    if reason!="trigger_missing_from_history" or not social_production.history_complete(history,messages):
+        return history,messages
+    for size in (10,5):
+        if size>=limit:
+            continue
+        alt=request(path+"?limit="+str(size))
+        projected=project_history(alt,provider,canonical,size)
+        check=social_production.readback_reason(raw_chat,projected,trigger)
+        if check in ("human_takeover","superseded_message"):
+            raise ReadbackMismatch(check)
+        if check or not social_production.history_complete(alt,projected):
+            continue
+        index={m["message_id"]:m for m in projected}
+        if any(index.get(m["message_id"])!=m for m in messages):
+            raise ReadbackMismatch("message_history_inconsistent")
+        head=request(path+"?limit=1")
+        current=project_history(head,provider,canonical,1)
+        check=social_production.readback_reason(raw_chat,current,trigger)
+        if check:
+            raise ReadbackMismatch(check)
+        return alt,projected
+    return history,messages
 
 def schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS social_reply_ledger (
@@ -162,7 +259,10 @@ def get_context(settings,args,_allow_pending=False):
         diag=event.get("production_diagnostic")
         if diag and diag["state"] in ("failed","skipped"):
             return denied(diag["reason"])
-    canonical,raw_chat,permitted = verified_chat(key,production,_allow_pending)
+    try:
+        canonical,raw_chat,permitted = verified_chat(key,production,_allow_pending,event["timestamp"] if production else None)
+    except ReadbackMismatch as exc:
+        return denied(str(exc))
     if not permitted:
         return denied("message_request_pending" if social_production.chat_state(raw_chat)=="pending" else "chat_excluded")
     path = path_for(key[1],canonical)+"/messages"
@@ -171,10 +271,12 @@ def get_context(settings,args,_allow_pending=False):
         or abs((datetime.fromisoformat(trigger["timestamp"])-datetime.fromisoformat(event["timestamp"])).total_seconds())>1):
         raise ValueError("Trigger mismatch")
     history = request(path+"?limit="+str(limit))
-    if not isinstance(history,dict) or not isinstance(history.get("data"),list):
-        raise ValueError("History schema mismatch")
-    messages = [p for item in history["data"][:limit] if (p:=project(item,key[0],canonical)) is not None]
-    messages.sort(key=lambda m:datetime.fromisoformat(m["timestamp"]))
+    messages=project_history(history,key[0],canonical,limit)
+    if production:
+        try:
+            history,messages=reconcile_history(path,key[0],canonical,limit,history,messages,trigger,raw_chat)
+        except ReadbackMismatch as exc:
+            return denied(str(exc))
     ts = datetime.fromisoformat(trigger["timestamp"])
     newer_outbound = any(m["direction"]=="outbound" and datetime.fromisoformat(m["timestamp"])>=ts for m in messages)
     latest = bool(messages and messages[-1]["message_id"]==event["message_id"] and
