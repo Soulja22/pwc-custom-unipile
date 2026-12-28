@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import social_messaging as s
+import social_mcp as m
 
 KEY=("instagram","acc_demo","webhook_demo")
 CANON="canonical_demo"
@@ -52,6 +53,23 @@ class MessagingTests(unittest.TestCase):
 
     def send(self,text="Pilot reply"):
         return s.send_reply(self.settings,{**ARGS,"text":text})
+
+    def test_read_write_tool_scopes(self):
+        tools={x["name"]:x for x in m.tools()}
+        read=tools["pwc_social_get_conversation_context"]
+        write=tools["pwc_social_send_reply"]
+        self.assertTrue(read["annotations"]["readOnlyHint"])
+        self.assertFalse(write["annotations"]["readOnlyHint"])
+        self.assertEqual(write["securitySchemes"][0]["scopes"],[m.SCOPE,m.WRITE_SCOPE])
+        req={"jsonrpc":"2.0","id":1,"method":"tools/call",
+             "params":{"name":"pwc_social_send_reply","arguments":{**ARGS,"text":"Pilot reply"}}}
+        r=m.dispatch(req,"demo",self.settings,frozenset({m.SCOPE}))
+        self.assertTrue(r["result"]["isError"])
+        self.mock.assert_not_called()
+        with patch.dict(os.environ,{"SOCIAL_MCP_SENDING_ENABLED":"false"}):
+            r=m.dispatch(req,"demo",self.settings,frozenset({m.SCOPE,m.WRITE_SCOPE}))
+        self.assertEqual(json.loads(r["result"]["content"][0]["text"])["reason"],"sending_disabled")
+        self.mock.assert_not_called()
 
     def test_context_alias(self):
         c=s.get_context(self.settings,ARGS)
